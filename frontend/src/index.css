@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  background-color: #EEF2F6;
+  color: #0F172A;
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+}
+
+/* Enterprise soft-slate atmospheric canvas matching GMR AIOps executive shell */
+.enterprise-canvas-bg {
+  background-color: #EEF2F6;
+  background-image:
+    radial-gradient(circle at 22% 18%, rgba(255, 255, 255, 0.72) 0%, transparent 52%),
+    radial-gradient(circle at 82% 84%, rgba(219, 234, 254, 0.45) 0%, transparent 48%);
+}
+
+/* Clean enterprise translucent white card */
+.enterprise-card {
+  background-color: rgba(255, 255, 255, 0.95);
+  border: 1px solid rgba(226, 232, 240, 0.9);
+  border-radius: 0.75rem;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+/* Subtle architectural grid for intersection digital twin frame */
+.iccc-blueprint-bg {
+  background-color: #F8FAFC;
+  background-image:
+    linear-gradient(to right, rgba(203, 213, 225, 0.35) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(203, 213, 225, 0.35) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* Clean light scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+@keyframes siren-flash {
+  0%, 100% {
+    opacity: 1;
+    filter: drop-shadow(0 0 6px rgba(225, 29, 72, 0.95));
+  }
+  50% {
+    opacity: 0.35;
+    filter: drop-shadow(0 0 8px rgba(37, 99, 235, 0.95));
+  }
+}
+
+.animate-siren {
+  animation: siren-flash 0.55s ease-in-out infinite;
+}

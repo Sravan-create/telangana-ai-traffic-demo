@@ -1,0 +1,19 @@
+# Python & ML artifacts
+backend/.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-shm
+*.db-wal
+backend/models/*.pt
+backend/models/*.mlpackage/
+backend/sample_videos/*.mp4
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# macOS & IDE
+.DS_Store
+*.log
