@@ -599,6 +599,45 @@ class CorridorConnector:
         }
         return self.corridor_decision
 
+    def seed_corridor_peak_bridge(self) -> list[dict[str, Any]]:
+        """Populate packed bidirectional bridge platoons when IT_CORRIDOR_PEAK runs on a connected corridor."""
+        if not self.connected:
+            self.bridge_vehicles.clear()
+            return []
+        self.bridge_vehicles.clear()
+        specs = (
+            ("J1_TO_J2", 0, 0.84, "bus"),
+            ("J1_TO_J2", 1, 0.76, "car"),
+            ("J1_TO_J2", 0, 0.62, "auto_rickshaw"),
+            ("J1_TO_J2", 1, 0.54, "two_wheeler"),
+            ("J1_TO_J2", 0, 0.38, "car"),
+            ("J1_TO_J2", 1, 0.32, "auto_rickshaw"),
+            ("J1_TO_J2", 0, 0.16, "two_wheeler"),
+            ("J1_TO_J2", 1, 0.10, "car"),
+            ("J2_TO_J1", 0, 0.82, "car"),
+            ("J2_TO_J1", 1, 0.74, "bus"),
+            ("J2_TO_J1", 0, 0.60, "two_wheeler"),
+            ("J2_TO_J1", 1, 0.52, "auto_rickshaw"),
+            ("J2_TO_J1", 0, 0.36, "bus"),
+            ("J2_TO_J1", 1, 0.30, "car"),
+            ("J2_TO_J1", 0, 0.14, "auto_rickshaw"),
+            ("J2_TO_J1", 1, 0.08, "two_wheeler"),
+        )
+        for direction, lane, prog, vt in specs:
+            self._bridge_seq += 1
+            self.bridge_vehicles.append(
+                {
+                    "id": f"BR-{direction[0]}{direction[-1]}-{self._bridge_seq:04d}",
+                    "type": vt,
+                    "dir": direction,
+                    "progress": round(prog, 4),
+                    "lane": lane,
+                    "speed": 0.22,
+                    "is_emergency": False,
+                }
+            )
+        return list(self.bridge_vehicles)
+
     def step_bridge_vehicles(
         self,
         dt: float,
@@ -609,19 +648,14 @@ class CorridorConnector:
         sim_j1: Any = None,
         sim_j2: Any = None,
     ) -> list[dict[str, Any]]:
-        """Advance physical bridge vehicles along the straight road between J1.EAST and J2.WEST."""
+        """Advance physical bridge vehicles along the straight road between J1.EAST and J2.WEST without dropping."""
         if not self.connected:
             self.bridge_vehicles.clear()
             return []
 
         dt = max(0.02, min(float(dt), 0.25))
-        speed_by_type = {
-            "two_wheeler": 0.34,
-            "auto_rickshaw": 0.27,
-            "car": 0.30,
-            "bus": 0.22,
-            "ambulance": 0.38,
-        }
+        bridge_spd = 0.22
+        bridge_gap = 0.14
 
         remaining: list[dict[str, Any]] = []
         for direction, downstream_jammed, target_sim, entry_arm in (
@@ -638,73 +672,75 @@ class CorridorConnector:
                 for bv in lane_items:
                     prog = float(bv["progress"])
                     vt = str(bv.get("type", "car"))
-                    base_spd = speed_by_type.get(vt, 0.28)
-                    cap = 0.88 if downstream_jammed else 1.05
-                    if front_prog is not None:
-                        cap = min(cap, front_prog - 0.14)
+                    is_emerg = bool(bv.get("is_emergency", False))
+                    spd = 0.26 if is_emerg else bridge_spd
+                    max_by_front = (front_prog - bridge_gap) if front_prog is not None else 1.10
+                    waiting_at_exit = prog >= 0.958 and float(bv.get("speed", 0.0)) <= 0.001
 
-                    if prog < cap - 0.002:
-                        new_prog = min(prog + base_spd * dt, cap)
-                        actual_spd = max(0.0, (new_prog - prog) / dt)
+                    if downstream_jammed:
+                        cap = min(0.88, max_by_front)
+                        if prog < cap - 0.002:
+                            new_prog = min(prog + spd * dt, cap)
+                            actual_spd = max(0.0, (new_prog - prog) / dt)
+                        else:
+                            new_prog = min(prog, cap)
+                            actual_spd = 0.0
                     else:
-                        new_prog = min(prog, cap)
-                        actual_spd = 0.0
-
-                    if new_prog >= 1.0 and not downstream_jammed:
-                        if target_sim is not None and hasattr(target_sim, "inject_bridge_arrival"):
-                            target_sim.inject_bridge_arrival(
-                                arm=entry_arm,
-                                vtype=vt,
-                                lane=lane,
-                                is_emergency=bool(bv.get("is_emergency", False)),
-                            )
-                        continue
+                        step_prog = prog + spd * dt
+                        reached_seam = front_prog is None and (step_prog >= 1.0 or waiting_at_exit)
+                        if reached_seam:
+                            accepted = True
+                            if target_sim is not None and hasattr(target_sim, "inject_bridge_arrival"):
+                                accepted = bool(
+                                    target_sim.inject_bridge_arrival(
+                                        arm=entry_arm,
+                                        vtype=vt,
+                                        lane=lane,
+                                        is_emergency=is_emerg,
+                                    )
+                                )
+                            if accepted:
+                                continue
+                            # Downstream arm full: hold cleanly at progress=0.96 without disappearing
+                            new_prog = 0.96
+                            actual_spd = 0.0
+                        else:
+                            cap = min(1.0, max_by_front)
+                            if prog < cap - 0.002:
+                                new_prog = min(step_prog, cap)
+                                actual_spd = max(0.0, (new_prog - prog) / dt)
+                            else:
+                                new_prog = max(0.0, min(prog, cap))
+                                actual_spd = 0.0
 
                     bv["progress"] = round(new_prog, 4)
                     bv["speed"] = round(actual_spd, 4)
                     remaining.append(bv)
                     front_prog = new_prog
 
-        # Feed new bridge vehicles from traffic exiting J1 eastward (OPPOSITE_ARM[j1_arm]) & J2 westward (OPPOSITE_ARM[j2_arm])
+        # Feed all exited vehicles directly onto the bridge in their matching lane (zero drops)
         j1_feed_arm = OPPOSITE_ARM.get(self.j1_arm, "WEST")
         j2_feed_arm = OPPOSITE_ARM.get(self.j2_arm, "EAST")
         for direction, exited_list in (
             ("J1_TO_J2", (j1_exited or {}).get(j1_feed_arm, [])),
             ("J2_TO_J1", (j2_exited or {}).get(j2_feed_arm, [])),
         ):
-            dir_vehs = [b for b in remaining if b["dir"] == direction]
-            if len(dir_vehs) >= 6:
-                continue
             for item in exited_list:
-                if len(dir_vehs) >= 6:
-                    break
-                pref_lane = int(item.get("lane", 0)) % 2
-                chosen_lane: int | None = None
-                for cand_lane in (pref_lane, 1 - pref_lane):
-                    near_start = any(
-                        int(b["lane"]) == cand_lane and float(b["progress"]) < 0.14
-                        for b in dir_vehs
-                    )
-                    if not near_start:
-                        chosen_lane = cand_lane
-                        break
-                if chosen_lane is None:
-                    continue
-
+                chosen_lane = 0 if int(item.get("lane", 0)) <= 0 else 1
                 vt = str(item.get("type", "car"))
                 is_emerg = bool(item.get("is_emergency", False) or vt == "ambulance")
                 self._bridge_seq += 1
-                new_bv = {
-                    "id": f"BR-{direction[0]}{direction[-1]}-{self._bridge_seq:04d}",
-                    "type": vt,
-                    "dir": direction,
-                    "progress": 0.0,
-                    "lane": chosen_lane,
-                    "speed": speed_by_type.get(vt, 0.28),
-                    "is_emergency": is_emerg,
-                }
-                remaining.append(new_bv)
-                dir_vehs.append(new_bv)
+                remaining.append(
+                    {
+                        "id": f"BR-{direction[0]}{direction[-1]}-{self._bridge_seq:04d}",
+                        "type": vt,
+                        "dir": direction,
+                        "progress": 0.0,
+                        "lane": chosen_lane,
+                        "speed": 0.26 if is_emerg else bridge_spd,
+                        "is_emergency": is_emerg,
+                    }
+                )
 
         remaining.sort(key=lambda b: (b["dir"], int(b["lane"]), -float(b["progress"])))
         self.bridge_vehicles = remaining

@@ -542,6 +542,9 @@ class EngineRuntime:
                 sim_j1=self.simulator,
                 sim_j2=self.simulator_j2,
             )
+            # Refresh vehicle snapshots after bridge arrival injection so J1/J2 seams have zero 1-tick gap
+            vehicles_sim = self.simulator.get_vehicles_sim()
+            j2_vehicles_sim = self.simulator_j2.get_vehicles_sim()
 
             # --- 2-Crossroad Corridor Connector Coordination + 8-Signal LLM Arbitration ---
             now_mono = time.monotonic()
@@ -1015,6 +1018,9 @@ async def trigger_scenario(
             if j2_scenario in ("LOW_VOLUME_VLM_EDGE", "IT_CORRIDOR_PEAK", "EQUAL_VOLUME_TIE") and runtime.signal_fsm_j2.phase == "GREEN":
                 runtime.signal_fsm_j2.remaining_sec = min(runtime.signal_fsm_j2.remaining_sec, 4.0)
 
+        if scenario_id == "IT_CORRIDOR_PEAK" and runtime.connector.connected:
+            runtime.connector.seed_corridor_peak_bridge()
+
         if scenario_id != "SIMULATE_CAMERA_DROP":
             runtime.failover_manager.update_camera_heartbeat({arm: True for arm in ARMS})
 
@@ -1238,6 +1244,8 @@ async def update_connector(
         )
         if req.connected is not None:
             runtime._last_blocked_junction = None
+            if req.connected and runtime.simulator is not None and runtime.simulator.active_scenario == "IT_CORRIDOR_PEAK":
+                runtime.connector.seed_corridor_peak_bridge()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

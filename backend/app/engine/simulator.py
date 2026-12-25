@@ -33,11 +33,11 @@ VEHICLE_BASE_SPEED: dict[str, float] = {
 }
 
 VEHICLE_MIN_GAP: dict[str, float] = {
-    "two_wheeler": 0.055,
-    "auto_rickshaw": 0.072,
-    "car": 0.078,
-    "bus": 0.102,
-    "ambulance": 0.085,
+    "two_wheeler": 0.042,
+    "auto_rickshaw": 0.052,
+    "car": 0.058,
+    "bus": 0.084,
+    "ambulance": 0.072,
 }
 
 STOP_LINE_PROGRESS = 0.44
@@ -379,41 +379,50 @@ class TrafficSimulator:
             self._vehicles[arm].clear()
 
         if scenario_id == "IT_CORRIDOR_PEAK":
-            target_counts = {"NORTH": 3, "SOUTH": 2, "EAST": 10, "WEST": 12}
+            target_counts = {"NORTH": 4, "SOUTH": 3, "EAST": 15, "WEST": 16}
             if corridor_arm and corridor_arm.upper() in ARMS:
                 c_arm = corridor_arm.upper()
                 opp = {"NORTH": "SOUTH", "SOUTH": "NORTH", "EAST": "WEST", "WEST": "EAST"}[c_arm]
-                target_counts[c_arm] = max(target_counts[c_arm], 12)
-                target_counts[opp] = max(target_counts[opp], 11)
+                target_counts[c_arm] = max(target_counts[c_arm], 16)
+                target_counts[opp] = max(target_counts[opp], 15)
         elif scenario_id == "LOW_VOLUME_VLM_EDGE":
             target_counts = {"NORTH": 2, "SOUTH": 1, "EAST": 2, "WEST": 1}
         else:  # NORMAL_BALANCED
-            target_counts = {"NORTH": 5, "SOUTH": 4, "EAST": 6, "WEST": 5}
+            target_counts = {"NORTH": 4, "SOUTH": 3, "EAST": 5, "WEST": 4}
 
         for arm, count in target_counts.items():
-            # Place vehicles in neat lanes back from the stop line (respecting VEHICLE_MIN_GAP)
-            lane_cursor = [0.43, 0.42]
+            # Place vehicles in neat lanes back from the stop line without rejecting larger trailing types
+            lane_cursor = [0.432, 0.422]
+            prev_pos: list[float | None] = [None, None]
+            prev_gap: list[float] = [0.0, 0.0]
             for idx in range(count):
                 lane = idx % 2
-                if scenario_id == "IT_CORRIDOR_PEAK" and arm == "WEST" and idx in (0, 1):
-                    vtype = "bus"
-                elif scenario_id == "IT_CORRIDOR_PEAK" and arm == "EAST" and idx == 0:
-                    vtype = "bus"
+                if scenario_id == "IT_CORRIDOR_PEAK" and arm in ("EAST", "WEST"):
+                    if idx == 0 or (arm == "WEST" and idx == 1):
+                        vtype = "bus"
+                    elif idx >= 10:
+                        vtype = "two_wheeler" if idx % 2 == 0 else "auto_rickshaw"
+                    else:
+                        vtype = self._pick_vehicle_type(scenario_id)
+                        if vtype == "bus":
+                            vtype = ("two_wheeler", "auto_rickshaw", "car")[idx % 3]
                 elif scenario_id == "LOW_VOLUME_VLM_EDGE" and arm == "NORTH" and idx == 0:
                     vtype = "bus"
                 else:
                     vtype = self._pick_vehicle_type(scenario_id)
-                    if scenario_id == "IT_CORRIDOR_PEAK" and vtype == "bus":
-                        vtype = "auto_rickshaw" if idx % 3 == 0 else "two_wheeler"
 
-                pos = lane_cursor[lane]
-                if pos < 0.015:
+                req_gap = VEHICLE_MIN_GAP[vtype]
+                if prev_pos[lane] is None:
+                    pos = lane_cursor[lane]
+                else:
+                    pos = min(lane_cursor[lane], prev_pos[lane] - max(prev_gap[lane], req_gap) - 0.002)
+                if pos < 0.012:
                     continue
                 spawned = self._spawn_vehicle(arm=arm, vtype=vtype, lane=lane, progress=pos)
                 if spawned is not None:
-                    lane_cursor[lane] -= VEHICLE_MIN_GAP[vtype] + 0.004
-                else:
-                    lane_cursor[lane] -= 0.065
+                    prev_pos[spawned.lane] = spawned.progress
+                    prev_gap[spawned.lane] = req_gap
+                    lane_cursor[spawned.lane] = spawned.progress - req_gap - 0.002
 
     def _spawn_intersection_jam(self, jam_arm: str | None = None) -> None:
         """Randomly pick an arm/direction and inject stalled middle-box gridlock for 5s hold + slow gradual clear."""
@@ -462,20 +471,35 @@ class TrafficSimulator:
         vtype: str,
         lane: int = 0,
         is_emergency: bool = False,
-    ) -> None:
-        """Spawn a vehicle arriving off the connecting corridor bridge onto entry arm."""
+    ) -> bool:
+        """Inject a bridge vehicle at progress=0.01 in its matching lane; return False if entry blocked so it waits cleanly at 0.96."""
         arm_u = arm.upper().strip()
         if arm_u not in ARMS or arm_u == self._forced_empty_arm:
-            return
+            return False
+        chosen_lane = 0 if int(lane) <= 0 else 1
         if is_emergency:
             if not any(v.is_emergency for v in self._vehicles[arm_u]):
-                self.spawn_corridor_ambulance(arm=arm_u, progress=0.06, lane=lane)
-            return
+                self.spawn_corridor_ambulance(arm=arm_u, progress=0.02, lane=chosen_lane)
+            return True
         queued_cnt = sum(1 for v in self._vehicles[arm_u] if v.progress <= STOP_LINE_PROGRESS + 0.03)
-        if queued_cnt >= 14:
-            return
         chosen_vt = vtype if vtype in VEHICLE_TYPES and vtype != "ambulance" else "car"
-        self._spawn_vehicle(arm=arm_u, vtype=chosen_vt, lane=lane, progress=0.02, is_emergency=False)
+        gap = VEHICLE_MIN_GAP[chosen_vt]
+        lane_vehs = [v for v in self._vehicles[arm_u] if v.lane == chosen_lane]
+        if queued_cnt >= 18 or any(v.progress < gap + 0.015 for v in lane_vehs):
+            return False
+        self._vehicles[arm_u].append(
+            SimVehicle(
+                id=self._next_id(arm_u, chosen_vt),
+                arm=arm_u,
+                vtype=chosen_vt,
+                lane=chosen_lane,
+                progress=0.01,
+                speed=VEHICLE_BASE_SPEED[chosen_vt],
+                is_emergency=False,
+                color_idx=self._rng.randint(0, len(CAR_PALETTE_BGR) - 1),
+            )
+        )
+        return True
 
     def spawn_corridor_ambulance(
         self,
@@ -573,14 +597,14 @@ class TrafficSimulator:
         # When live .mp4 video captures are active, sync_with_detections drives non-emergency spawning
         if not self._video_captures:
             if self._active_scenario == "IT_CORRIDOR_PEAK":
-                rates = {"NORTH": 0.16, "SOUTH": 0.14, "EAST": 0.62, "WEST": 0.72}
-                max_per_arm = {"NORTH": 5, "SOUTH": 4, "EAST": 14, "WEST": 14}
+                rates = {"NORTH": 0.20, "SOUTH": 0.18, "EAST": 1.15, "WEST": 1.25}
+                max_per_arm = {"NORTH": 6, "SOUTH": 5, "EAST": 18, "WEST": 18}
             elif self._active_scenario in ("LOW_VOLUME_VLM_EDGE", "SIMULATE_VLM_STALL"):
                 rates = {"NORTH": 0.10, "SOUTH": 0.08, "EAST": 0.10, "WEST": 0.08}
                 max_per_arm = {"NORTH": 3, "SOUTH": 3, "EAST": 3, "WEST": 3}
             else:
-                rates = {"NORTH": 0.28, "SOUTH": 0.25, "EAST": 0.30, "WEST": 0.27}
-                max_per_arm = {"NORTH": 9, "SOUTH": 9, "EAST": 9, "WEST": 9}
+                rates = {"NORTH": 0.20, "SOUTH": 0.18, "EAST": 0.22, "WEST": 0.20}
+                max_per_arm = {"NORTH": 5, "SOUTH": 5, "EAST": 6, "WEST": 5}
 
             for arm in ARMS:
                 if arm == self._forced_empty_arm:
@@ -716,7 +740,10 @@ class TrafficSimulator:
             self._jam_active = False
             self._jam_clearing = False
             self._jam_hold_remaining_sec = 0.0
+            self._jam_arm = None
             self._jam_cleared = True
+            if self._active_scenario == "INTERSECTION_BLOCKED":
+                self._active_scenario = "NORMAL_BALANCED"
 
         organic_jam = any(
             0.45 <= v.progress <= 0.64

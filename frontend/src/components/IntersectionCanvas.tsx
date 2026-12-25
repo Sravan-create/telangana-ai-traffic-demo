@@ -796,7 +796,7 @@ function computeBridgeVehicleTransform(
   lane: number | undefined,
   progress: number
 ): { x: number; y: number; angle: number } {
-  const clamped = Math.max(-0.04, Math.min(1.04, progress));
+  const clamped = Math.max(0.0, Math.min(1.0, progress));
   const laneSlot =
     typeof lane === 'number'
       ? Math.abs(Math.round(lane)) % 2
@@ -805,13 +805,13 @@ function computeBridgeVehicleTransform(
 
   if (dir === 'J1_TO_J2') {
     return {
-      x: 772 + clamped * 236,
+      x: 800 + clamped * 180,
       y: CY - offset,
       angle: 0,
     };
   }
   return {
-    x: 1008 - clamped * 236,
+    x: 980 - clamped * 180,
     y: CY + offset,
     angle: 180,
   };
@@ -870,7 +870,7 @@ function useBridgeVehicleInterpolation(bridgeVehicles: BridgeVehicle[]) {
         if (!el) return;
 
         const ageSec = Math.min(0.12, (now - state.lastUpdateMs) / 1000);
-        const desired = Math.min(1.04, state.targetProgress + state.speed * ageSec);
+        const desired = Math.min(1.0, Math.max(0.0, state.targetProgress + state.speed * ageSec));
         const alpha = 1 - Math.exp(-16 * dt);
         state.displayProgress += (desired - state.displayProgress) * alpha;
 
@@ -977,7 +977,11 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
               data-testid="spillback-hold-badge"
               className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-900"
             >
-              SPILLBACK HOLD (J2.{connector.junction_2.arm})
+              SPILLBACK HOLD (
+              {j2.signal_state.intersection_blocked && !j1.signal_state.intersection_blocked
+                ? `J1.${connector.junction_1.arm}`
+                : `J2.${connector.junction_2.arm}`}
+              )
             </span>
           )}
           {(j1Emerg.length > 0 || j2Emerg.length > 0) && (
@@ -1013,8 +1017,20 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
           role="img"
           aria-label="Unified J1 and J2 Connected Straight-Road Corridor Digital Twin"
         >
-          {/* Left Crossroad: J1 (Gachibowli) at x = 0..800 */}
-          <g transform="translate(0, 0)">
+          <defs>
+            <clipPath id="clip-j1-corridor">
+              <rect x="0" y="0" width="800" height="500" />
+            </clipPath>
+            <clipPath id="clip-bridge-corridor">
+              <rect x="800" y="0" width="180" height="500" />
+            </clipPath>
+            <clipPath id="clip-j2-corridor">
+              <rect x="0" y="0" width="800" height="500" />
+            </clipPath>
+          </defs>
+
+          {/* Left Crossroad: J1 (Gachibowli) clipped strictly to x = 0..800 */}
+          <g transform="translate(0, 0)" clipPath="url(#clip-j1-corridor)">
             <CrossroadSvgContent
               junctionId="J1"
               signalState={j1.signal_state}
@@ -1025,8 +1041,8 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
             />
           </g>
 
-          {/* Right Crossroad: J2 (Cyber Towers) at x = 980..1780 */}
-          <g transform="translate(980, 0)">
+          {/* Right Crossroad: J2 (Cyber Towers) clipped strictly to x = 980..1780 */}
+          <g transform="translate(980, 0)" clipPath="url(#clip-j2-corridor)">
             <CrossroadSvgContent
               junctionId="J2"
               signalState={j2.signal_state}
@@ -1043,30 +1059,30 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
             />
           </g>
 
-          {/* Seamless Continuous Connecting Road Corridor (x = 784..996) */}
-          <g data-testid="continuous-connecting-road">
+          {/* Seamless Continuous Connecting Road Corridor clipped strictly to x = 800..980 */}
+          <g data-testid="continuous-connecting-road" clipPath="url(#clip-bridge-corridor)">
             {/* Road Shoulders / Curbs */}
-            <rect x="784" y={CY - HALF_ROAD - 4} width="212" height={HALF_ROAD * 2 + 8} fill="#475569" />
+            <rect x="800" y={CY - HALF_ROAD - 4} width="180" height={HALF_ROAD * 2 + 8} fill="#475569" />
             {/* Continuous Medium-Slate Asphalt */}
-            <rect x="784" y={CY - HALF_ROAD} width="212" height={HALF_ROAD * 2} fill="#334155" />
+            <rect x="800" y={CY - HALF_ROAD} width="180" height={HALF_ROAD * 2} fill="#334155" />
 
             {/* Subtle Corridor Flow Tint */}
             <rect
-              x="784"
+              x="800"
               y={CY - HALF_ROAD + 2}
-              width="212"
+              width="180"
               height={HALF_ROAD * 2 - 4}
               fill={isSpillback ? 'rgba(245, 158, 11, 0.08)' : 'rgba(16, 185, 129, 0.06)'}
             />
 
             {/* Continuous Double Yellow Median */}
-            <line x1="784" y1={CY - 2} x2="996" y2={CY - 2} stroke="#FBBF24" strokeWidth="1.6" opacity="0.75" />
-            <line x1="784" y1={CY + 2} x2="996" y2={CY + 2} stroke="#FBBF24" strokeWidth="1.6" opacity="0.75" />
+            <line x1="800" y1={CY - 2} x2="980" y2={CY - 2} stroke="#FBBF24" strokeWidth="1.6" opacity="0.75" />
+            <line x1="800" y1={CY + 2} x2="980" y2={CY + 2} stroke="#FBBF24" strokeWidth="1.6" opacity="0.75" />
 
             {/* Continuous Dashed Lane Dividers */}
             <g stroke="#E2E8F0" strokeWidth="1.2" strokeDasharray="10 10" opacity="0.75">
-              <line x1="784" y1={CY - 38} x2="996" y2={CY - 38} />
-              <line x1="784" y1={CY + 38} x2="996" y2={CY + 38} />
+              <line x1="800" y1={CY - 38} x2="980" y2={CY - 38} />
+              <line x1="800" y1={CY + 38} x2="980" y2={CY + 38} />
             </g>
 
             {/* Bidirectional Flow Arrows on Connecting Road */}
@@ -1076,25 +1092,25 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
             </g>
 
             {/* Top Corridor Link Margin Card */}
-            <g transform="translate(796, 16)">
+            <g transform="translate(806, 16)">
               <rect
                 x="0"
                 y="0"
-                width="188"
+                width="168"
                 height="142"
                 rx="12"
                 fill="#FFFFFF"
                 stroke={isSpillback ? '#F59E0B' : '#CBD5E1'}
                 strokeWidth="1.2"
               />
-              <text x="94" y="28" textAnchor="middle" fill="#64748B" fontSize="9.5" fontWeight="700" fontFamily="JetBrains Mono, monospace">
+              <text x="84" y="28" textAnchor="middle" fill="#64748B" fontSize="9.5" fontWeight="700" fontFamily="JetBrains Mono, monospace">
                 CORRIDOR ARTERIAL
               </text>
-              <text x="94" y="54" textAnchor="middle" fill="#0F172A" fontSize="13" fontWeight="800" fontFamily="JetBrains Mono, monospace">
+              <text x="84" y="54" textAnchor="middle" fill="#0F172A" fontSize="12" fontWeight="800" fontFamily="JetBrains Mono, monospace">
                 J1.{connector.junction_1.arm} ⇄ J2.{connector.junction_2.arm}
               </text>
               <rect
-                x="24"
+                x="14"
                 y="70"
                 width="140"
                 height="24"
@@ -1104,40 +1120,40 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
                 strokeWidth="1"
               />
               <text
-                x="94"
+                x="84"
                 y="86"
                 textAnchor="middle"
                 fill={isSpillback ? '#92400E' : '#047857'}
-                fontSize="10"
+                fontSize="9.5"
                 fontWeight="800"
                 fontFamily="JetBrains Mono, monospace"
               >
                 {isSpillback ? 'SPILLBACK HOLD' : 'GREEN WAVE SYNCED'}
               </text>
-              <text x="94" y="118" textAnchor="middle" fill="#475569" fontSize="10" fontWeight="700" fontFamily="JetBrains Mono, monospace">
+              <text x="84" y="118" textAnchor="middle" fill="#475569" fontSize="9.5" fontWeight="700" fontFamily="JetBrains Mono, monospace">
                 OFFSET: {connector.travel_offset_sec}s • {connector.effective_first} FIRST
               </text>
             </g>
 
             {/* Bottom 8-Signal Corridor Telemetry Margin Card */}
-            <g transform="translate(796, 342)">
-              <rect x="0" y="0" width="188" height="142" rx="12" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="1.2" />
-              <text x="94" y="28" textAnchor="middle" fill="#64748B" fontSize="9.5" fontWeight="700" fontFamily="JetBrains Mono, monospace">
+            <g transform="translate(806, 342)">
+              <rect x="0" y="0" width="168" height="142" rx="12" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="1.2" />
+              <text x="84" y="28" textAnchor="middle" fill="#64748B" fontSize="9.5" fontWeight="700" fontFamily="JetBrains Mono, monospace">
                 8-SIGNAL AI ARBITRATION
               </text>
-              <text x="94" y="54" textAnchor="middle" fill="#059669" fontSize="12.5" fontWeight="800" fontFamily="JetBrains Mono, monospace">
+              <text x="84" y="54" textAnchor="middle" fill="#059669" fontSize="12" fontWeight="800" fontFamily="JetBrains Mono, monospace">
                 J1:{j1GreenLabel} | J2:{j2GreenLabel}
               </text>
-              <text x="94" y="78" textAnchor="middle" fill="#DC2626" fontSize="10.5" fontWeight="700" fontFamily="JetBrains Mono, monospace">
+              <text x="84" y="78" textAnchor="middle" fill="#DC2626" fontSize="10" fontWeight="700" fontFamily="JetBrains Mono, monospace">
                 {redCount} ARMS HELD RED
               </text>
-              <rect x="24" y="94" width="140" height="24" rx="8" fill="#F1F5F9" stroke="#CBD5E1" strokeWidth="1" />
-              <text x="94" y="110" textAnchor="middle" fill="#1E293B" fontSize="10" fontWeight="800" fontFamily="JetBrains Mono, monospace">
+              <rect x="14" y="94" width="140" height="24" rx="8" fill="#F1F5F9" stroke="#CBD5E1" strokeWidth="1" />
+              <text x="84" y="110" textAnchor="middle" fill="#1E293B" fontSize="9.5" fontWeight="800" fontFamily="JetBrains Mono, monospace">
                 LINK VEHICLES: {bridgeVehicles.length}
               </text>
             </g>
 
-            {/* Live 60 FPS Bridge Vehicles Driving Between J1 and J2 */}
+            {/* Live 60 FPS Bridge Vehicles Driving Between J1 (x=800) and J2 (x=980) */}
             <g data-testid="bridge-vehicles-layer">
               {bridgeVehicles.map((bv) => {
                 const init = computeBridgeVehicleTransform(
