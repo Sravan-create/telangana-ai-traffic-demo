@@ -13,6 +13,7 @@ import { FailoverBanner } from './components/FailoverBanner';
 import { LlmsBrainView } from './components/LlmsBrainView';
 import { OverviewView } from './components/OverviewView';
 import { SidebarNav } from './components/SidebarNav';
+import { YoloShowcaseView } from './components/YoloShowcaseView';
 import {
   DEFAULT_ROLE_PERMISSIONS,
   INITIAL_TELEMETRY,
@@ -420,8 +421,12 @@ export function App() {
                 telemetry={telemetry}
                 activeRole={activeRole}
                 permissions={permissions}
+                pendingScenario={pendingScenario}
+                onTriggerScenario={(id) => void handleTriggerScenario(id)}
               />
             )}
+
+            {activeView === 'yolo_demo' && <YoloShowcaseView />}
 
             {activeView === 'policy' && (
               <CustomizationView

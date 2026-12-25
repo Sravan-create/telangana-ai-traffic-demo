@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import time
 from typing import Any
 
 from app.config import ARMS, JUNCTION_1_SHORT_NAME, JUNCTION_2_NAME, OPPOSITE_ARM
 
 PRIORITY_MODES: tuple[str, ...] = ("J1_FIRST", "J2_FIRST", "AI_AUTO")
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 class CorridorConnector:
@@ -30,6 +35,26 @@ class CorridorConnector:
 
         self._last_lead_green_started_at: float | None = None
         self._wave_dispatched_stamp: float | None = None
+        self.corridor_decision: dict[str, Any] = {
+            "j1_green": "NORTH",
+            "j2_green": "EAST",
+            "red_arms": [
+                "J1.SOUTH",
+                "J1.EAST",
+                "J1.WEST",
+                "J2.NORTH",
+                "J2.SOUTH",
+                "J2.WEST",
+            ],
+            "timestamp": _utc_iso(),
+            "all_8_counts": {
+                f"{j}.{a}": {"vehicle_count": 0, "pcu": 0.0, "red_wait_sec": 0.0, "emergency": False}
+                for j in ("J1", "J2")
+                for a in ARMS
+            },
+            "reason": "Initialized 8-signal corridor arbitrator across J1 and J2.",
+            "latency_ms": 0.2,
+        }
 
     def configure(
         self,
@@ -208,6 +233,17 @@ class CorridorConnector:
         follow_pcu = float(follow_arm_info.get("pcu", 0.0))
         follow_skips = int(follow_fsm.skips.get(follow_arm, 0))
 
+        j1_jammed = bool(getattr(j1_fsm, "intersection_blocked", False))
+        if j1_jammed:
+            self._last_lead_green_started_at = None
+            self._wave_dispatched_stamp = None
+            self.sync_status = "SPILLBACK_HOLD"
+            self.arbitration_reason = (
+                f"SPILLBACK HOLD: J1 intersection jammed (ALL_RED) — holding J2.{self.j2_arm} RED "
+                "while serving J2 cross-traffic."
+            )
+            return self.to_dict()
+
         spillback_detected = self.spillback_guard and (
             follow_q >= 29
             or follow_pcu >= 32.0
@@ -373,6 +409,131 @@ class CorridorConnector:
             "connector": self.to_dict(),
         }
 
+    @staticmethod
+    def _build_arm_snapshot(
+        arm_stats: dict[str, dict[str, Any]],
+        fsm: Any,
+    ) -> dict[str, dict[str, Any]]:
+        red_waits = getattr(fsm, "red_wait_sec", {}) if fsm is not None else {}
+        return {
+            arm: {
+                "vehicle_count": int(arm_stats.get(arm, {}).get("queued_vehicles", 0)),
+                "pcu": round(float(arm_stats.get(arm, {}).get("pcu", 0.0)), 2),
+                "red_wait_sec": round(float(red_waits.get(arm, 0.0)), 1),
+                "emergency": bool(arm_stats.get(arm, {}).get("emergency", False)),
+                "counts": dict(arm_stats.get(arm, {}).get("counts", {})),
+            }
+            for arm in ARMS
+        }
+
+    async def arbitrate_8_signals(
+        self,
+        j1_stats: dict[str, dict[str, Any]],
+        j2_stats: dict[str, dict[str, Any]],
+        j1_last_5: list[dict[str, Any]],
+        j2_last_5: list[dict[str, Any]],
+        j1_fsm: Any = None,
+        j2_fsm: Any = None,
+        vlm_brain: Any = None,
+        current_timestamp: str | None = None,
+        simulate_stall: bool = False,
+    ) -> dict[str, Any]:
+        """Arbitrate all 8 signal sides (J1.NORTH..WEST + J2.NORTH..WEST) via MLXVLMBrain or deterministic fallback."""
+        t0 = time.perf_counter()
+        ts = current_timestamp or _utc_iso()
+        j1_arms = self._build_arm_snapshot(j1_stats, j1_fsm)
+        j2_arms = self._build_arm_snapshot(j2_stats, j2_fsm)
+        j1_blocked = bool(getattr(j1_fsm, "intersection_blocked", False))
+        j2_blocked = bool(getattr(j2_fsm, "intersection_blocked", False))
+
+        all_8_counts: dict[str, dict[str, Any]] = {}
+        for j_label, amap in (("J1", j1_arms), ("J2", j2_arms)):
+            for arm in ARMS:
+                entry = amap[arm]
+                all_8_counts[f"{j_label}.{arm}"] = {
+                    "vehicle_count": entry["vehicle_count"],
+                    "pcu": entry["pcu"],
+                    "red_wait_sec": entry["red_wait_sec"],
+                    "emergency": entry["emergency"],
+                    "timestamp": ts,
+                }
+
+        connector_cfg = {
+            "connected": self.connected,
+            "j1_arm": self.j1_arm,
+            "j2_arm": self.j2_arm,
+            "priority_mode": self.priority_mode,
+            "travel_offset_sec": self.travel_offset_sec,
+            "green_wave_active": self.green_wave_active,
+            "spillback_guard": self.spillback_guard,
+            "j1_intersection_blocked": j1_blocked,
+            "j2_intersection_blocked": j2_blocked,
+        }
+
+        if vlm_brain is not None and hasattr(vlm_brain, "decide_corridor_8_signals"):
+            res = await vlm_brain.decide_corridor_8_signals(
+                j1_arms=j1_arms,
+                j2_arms=j2_arms,
+                j1_last_5=j1_last_5,
+                j2_last_5=j2_last_5,
+                connector_cfg=connector_cfg,
+                current_timestamp=ts,
+                simulate_stall=simulate_stall,
+            )
+            merged_8 = res.get("all_8_counts") or all_8_counts
+            self.corridor_decision = {
+                "j1_green": str(res.get("j1_green", "NORTH")),
+                "j2_green": str(res.get("j2_green", "EAST")),
+                "red_arms": list(res.get("red_arms", [])),
+                "timestamp": str(res.get("timestamp") or ts),
+                "all_8_counts": merged_8,
+                "reason": str(res.get("reason", "8-signal LLM arbitration completed.")),
+                "latency_ms": round(float(res.get("latency_ms", 0.5)), 2),
+            }
+            return self.corridor_decision
+
+        # Deterministic 8-signal arbitration fallback (mirrors MLXVLMBrain rules)
+        def _pick_arm(arms_map: dict[str, dict[str, Any]], exclude: str | None = None) -> str:
+            cands = [a for a in ARMS if a != exclude]
+            emerg = [a for a in cands if arms_map[a]["emergency"]]
+            if emerg:
+                return emerg[0]
+            return max(
+                cands,
+                key=lambda a: (arms_map[a]["pcu"], arms_map[a]["vehicle_count"], arms_map[a]["red_wait_sec"]),
+            )
+
+        if j1_blocked:
+            j1_green = "ALL_RED"
+            j2_green = _pick_arm(j2_arms, exclude=self.j2_arm)
+            red_arms = [f"J1.{a}" for a in ARMS] + [f"J2.{a}" for a in ARMS if a != j2_green]
+            reason = (
+                f"SPILLBACK HOLD at {ts}: J1 jammed (ALL_RED) -> holding J2.{self.j2_arm} RED; "
+                f"serving J2 cross-traffic on J2.{j2_green}."
+            )
+        else:
+            j1_green = _pick_arm(j1_arms)
+            if self.green_wave_active and self.connected and j1_green == self.j1_arm and not j2_arms[self.j2_arm]["emergency"]:
+                j2_green = self.j2_arm
+            else:
+                j2_green = _pick_arm(j2_arms)
+            red_arms = [f"J1.{a}" for a in ARMS if a != j1_green] + [f"J2.{a}" for a in ARMS if a != j2_green]
+            reason = (
+                f"8-signal corridor arbitrage at {ts}: J1.{j1_green} GREEN ({j1_arms[j1_green]['vehicle_count']} veh) "
+                f"& J2.{j2_green} GREEN ({j2_arms[j2_green]['vehicle_count']} veh); {len(red_arms)} arms RED."
+            )
+
+        self.corridor_decision = {
+            "j1_green": j1_green,
+            "j2_green": j2_green,
+            "red_arms": red_arms,
+            "timestamp": ts,
+            "all_8_counts": all_8_counts,
+            "reason": reason,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+        return self.corridor_decision
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize corridor connector state for REST and WebSocket payloads."""
         return {
@@ -395,4 +556,5 @@ class CorridorConnector:
             "spillback_guard": self.spillback_guard,
             "sync_status": self.sync_status,
             "arbitration_reason": self.arbitration_reason,
+            "corridor_decision": dict(self.corridor_decision),
         }

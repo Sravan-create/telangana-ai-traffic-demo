@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
+import inspect
 import logging
 import math
 import time
@@ -59,6 +60,20 @@ class SignalFSM:
         }
 
         self.last_4_greens: deque[str] = deque([self.active_arm], maxlen=4)
+        self.last_5_signals: deque[dict[str, Any]] = deque(
+            [
+                {
+                    "arm": self.active_arm,
+                    "vehicle_count": 0,
+                    "pcu": 0.0,
+                    "timestamp": _utc_iso(),
+                    "duration_sec": default_green,
+                    "red_wait_sec": 0.0,
+                }
+            ],
+            maxlen=5,
+        )
+        self.spillback_hold_arm: str | None = None
         self.skips: dict[str, int] = {arm: 0 for arm in ARMS}
         self._served_since: dict[str, set[str]] = {arm: set() for arm in ARMS}
         self.red_wait_sec: dict[str, float] = {arm: 0.0 for arm in ARMS}
@@ -345,6 +360,7 @@ class SignalFSM:
         # Capture cumulative red wait and vehicle count BEFORE resetting red_wait_sec[arm]
         wait_before_switch = round(float(self.red_wait_sec.get(arm, 0.0)), 2)
         veh_count = int(self._last_arm_stats.get(arm, {}).get("queued_vehicles", 0))
+        pcu_before_switch = round(float(self._last_arm_stats.get(arm, {}).get("pcu", 0.0)), 2)
 
         self.active_arm = arm
         self.phase = "GREEN"
@@ -386,6 +402,16 @@ class SignalFSM:
                 self.ghost_greens_eliminated += 1
 
         self._apply_decision_metadata(arm, duration_sec, meta)
+        self.last_5_signals.append(
+            {
+                "arm": arm,
+                "vehicle_count": veh_count,
+                "pcu": pcu_before_switch,
+                "timestamp": self.decided_at,
+                "duration_sec": int(duration_sec),
+                "red_wait_sec": wait_before_switch,
+            }
+        )
         self._pending_force_override = None
         self._wave_override_pending = False
 
@@ -477,7 +503,13 @@ class SignalFSM:
         """Filter non-empty waiting arms excluding >=2-green cooldown arms unless sole busy or all halted."""
         halted = self.get_halted_arms()
         halted_set = set(halted)
-        non_empty = [a for a in ARMS if arm_stats.get(a, {}).get("queued_vehicles", 0) > 0]
+        blocked_set = {self.spillback_hold_arm} if self.spillback_hold_arm in ARMS else set()
+        non_empty = [
+            a for a in ARMS
+            if a not in blocked_set and arm_stats.get(a, {}).get("queued_vehicles", 0) > 0
+        ]
+        if not non_empty and blocked_set:
+            non_empty = [a for a in ARMS if a not in blocked_set and a != exclude_active]
         waiting_others = [a for a in non_empty if a != exclude_active]
 
         eligible_others = [a for a in waiting_others if a not in halted_set]
@@ -492,8 +524,8 @@ class SignalFSM:
         if non_empty:
             return non_empty, halted, False
 
-        fallback = [a for a in ARMS if a != exclude_active]
-        return (fallback or list(ARMS)), halted, False
+        fallback = [a for a in ARMS if a != exclude_active and a not in blocked_set]
+        return (fallback or [a for a in ARMS if a not in blocked_set] or list(ARMS)), halted, False
 
     def _preview_next_arm(self, arm_stats: dict[str, dict[str, Any]], active_tier: str) -> str:
         """Compute lightweight preview of the likely next green arm."""
@@ -721,7 +753,7 @@ class SignalFSM:
         )
         heavy_jam_or_halt = (top_count >= 7) or (top_pcu >= 8.0) or bool(halted_arms)
 
-        if not is_tied_or_edge and not heavy_jam_or_halt:
+        if not is_tied_or_edge and not heavy_jam_or_halt and len(sorted_arms) < 2:
             ms = round((time.perf_counter() - t0) * 1000.0, 2)
             scaled_dur = self._scaled_green_duration(top_count, top_pcu)
             dec_payload = {
@@ -757,9 +789,10 @@ class SignalFSM:
                 "latency_ms": ms,
             }
 
-        # Tied / low-volume / heavy-jam / cooldown-enforced routing -> invoke per-signal MLX VLM
+        # Tied / low-volume / heavy-jam / cooldown-enforced / multi-arm routing -> invoke per-signal MLX VLM
         vlm_trigger = "VLM_TIE_BREAK" if is_tied_or_edge else trigger
         vlm_tied_arg = tied_arms if is_tied_or_edge else []
+        current_ts = _utc_iso()
         arm_summaries = {
             arm: {
                 "vehicle_count": arm_stats[arm]["queued_vehicles"],
@@ -779,18 +812,24 @@ class SignalFSM:
 
         try:
             if hasattr(vlm_brain, "decide_for_signal"):
-                vlm_res = await vlm_brain.decide_for_signal(
-                    junction_id=self.junction_code,
-                    active_arm=active_arm_at_call,
-                    tied_arms=vlm_tied_arg,
-                    arm_summaries=arm_summaries,
-                    frames_bgr=frames_bgr,
-                    red_wait_sec={a: round(self.red_wait_sec.get(a, 0.0), 2) for a in ARMS},
-                    last_4_greens=list(self.last_4_greens),
-                    config=self.config,
-                    trigger=vlm_trigger,
-                    simulate_stall=vlm_stall_simulated,
-                )
+                vlm_kwargs: dict[str, Any] = {
+                    "junction_id": self.junction_code,
+                    "active_arm": active_arm_at_call,
+                    "tied_arms": vlm_tied_arg,
+                    "arm_summaries": arm_summaries,
+                    "frames_bgr": frames_bgr,
+                    "red_wait_sec": {a: round(self.red_wait_sec.get(a, 0.0), 2) for a in ARMS},
+                    "last_4_greens": list(self.last_4_greens),
+                    "config": self.config,
+                    "trigger": vlm_trigger,
+                    "simulate_stall": vlm_stall_simulated,
+                }
+                sig_params = inspect.signature(vlm_brain.decide_for_signal).parameters
+                if "last_5_signals" in sig_params:
+                    vlm_kwargs["last_5_signals"] = list(self.last_5_signals)
+                if "current_timestamp" in sig_params:
+                    vlm_kwargs["current_timestamp"] = current_ts
+                vlm_res = await vlm_brain.decide_for_signal(**vlm_kwargs)
             else:
                 vlm_res = await vlm_brain.decide(
                     arm_summaries=arm_summaries,
@@ -1007,6 +1046,7 @@ class SignalFSM:
                 "ambulance_post_clear_sec": round(self.ambulance_post_clear_sec, 1),
                 "vip_active": bool(self.vip_active),
                 "intersection_blocked": bool(self.intersection_blocked),
+                "spillback_hold_arm": self.spillback_hold_arm,
                 "halted_arms": self.get_halted_arms(),
                 "dual_ambulance_queue": list(self.dual_ambulance_queue),
                 "arms": arms_payload,
@@ -1019,6 +1059,7 @@ class SignalFSM:
                 "http_status": self.decision_http_status,
                 "last_decision": self.last_decision,
                 "last_4_greens": list(self.last_4_greens),
+                "last_5_signals": list(self.last_5_signals),
                 "fairness_override": self.fairness_override,
                 "emergency_override": self.emergency_override,
                 "decided_at": self.decided_at,
@@ -1078,9 +1119,15 @@ class SignalFSM:
         ambulance_progress: dict[str, float | None] | None = None,
         vip_active: bool = False,
         junction_blocked: bool = False,
+        spillback_hold_arm: str | None = None,
     ) -> dict[str, Any]:
-        """Advance timers, VIP/jam holds, dual-ambulance preemption, 5s YOLO poll, T-10 lookahead, and safety interlock."""
+        """Advance timers, VIP/jam/spillback holds, dual-ambulance preemption, 5s YOLO poll, T-10 lookahead, and safety interlock."""
         self._last_arm_stats = arm_stats
+        self.spillback_hold_arm = (
+            spillback_hold_arm.upper().strip()
+            if spillback_hold_arm and spillback_hold_arm.upper().strip() in ARMS
+            else None
+        )
         dt = max(0.02, min(dt, 0.25))
         amb_prog_map = ambulance_progress or {}
 
@@ -1098,6 +1145,36 @@ class SignalFSM:
         lookahead_window = float(self.config.get("lookahead_sec", 10))
         self.yolo_poll_interval_sec = int(poll_interval)
         just_entered_yellow = False
+
+        # 0. Corridor Spillback Hold: prevent dumping vehicles from spillback_hold_arm into jammed neighbor junction
+        if (
+            self.spillback_hold_arm is not None
+            and active_tier != "TIER_3"
+            and self.ambulance_active_arm != self.spillback_hold_arm
+            and not arm_stats.get(self.spillback_hold_arm, {}).get("emergency", False)
+            and self._pending_force_override is None
+        ):
+            hold_arm = self.spillback_hold_arm
+            cross_choice = self._choose_deterministic(
+                arm_stats,
+                mode="SPILLBACK_HOLD",
+                reason_prefix="Corridor spillback hold (serving cross-traffic while J1 jammed)",
+                trigger="SPILLBACK_HOLD",
+            )
+            if self.phase == "GREEN" and self.active_arm == hold_arm:
+                if self._pending_decision_task is not None and not self._pending_decision_task.done():
+                    self._pending_decision_task.cancel()
+                self._pending_decision_task = None
+                self.next_planned_arm = cross_choice["green_arm"]
+                self._planned_duration_sec = int(cross_choice["duration_sec"])
+                self._planned_decision_meta = cross_choice
+                self._enter_yellow()
+                just_entered_yellow = True
+                self._lookahead_decided_this_phase = True
+            elif self.phase in ("YELLOW", "ALL_RED") and self.next_planned_arm == hold_arm:
+                self.next_planned_arm = cross_choice["green_arm"]
+                self._planned_duration_sec = int(cross_choice["duration_sec"])
+                self._planned_decision_meta = cross_choice
 
         # 0A. Intersection Jam Hold (ALL_RED while middle intersection box [0.45..0.64] clears)
         if junction_blocked:

@@ -289,7 +289,7 @@ class TrafficSimulator:
             self._vlm_stall_simulated = False
             self._camera_drop_simulated = False
             self._camera_drop_started_at = None
-            self._seed_scenario_vehicles(scenario_id)
+            self._seed_scenario_vehicles(scenario_id, corridor_arm=corridor_arm)
 
         return self.scenario_state()
 
@@ -356,21 +356,30 @@ class TrafficSimulator:
         self._vehicles[arm].append(veh)
         return veh
 
-    def _seed_scenario_vehicles(self, scenario_id: str) -> None:
+    def _seed_scenario_vehicles(
+        self,
+        scenario_id: str,
+        corridor_arm: str | None = None,
+    ) -> None:
         """Populate deterministic yet lively traffic queues tailored to the selected scenario."""
         for arm in ARMS:
             self._vehicles[arm].clear()
 
         if scenario_id == "IT_CORRIDOR_PEAK":
-            target_counts = {"NORTH": 3, "SOUTH": 2, "EAST": 8, "WEST": 13}
+            target_counts = {"NORTH": 3, "SOUTH": 2, "EAST": 10, "WEST": 12}
+            if corridor_arm and corridor_arm.upper() in ARMS:
+                c_arm = corridor_arm.upper()
+                opp = {"NORTH": "SOUTH", "SOUTH": "NORTH", "EAST": "WEST", "WEST": "EAST"}[c_arm]
+                target_counts[c_arm] = max(target_counts[c_arm], 12)
+                target_counts[opp] = max(target_counts[opp], 11)
         elif scenario_id == "LOW_VOLUME_VLM_EDGE":
             target_counts = {"NORTH": 2, "SOUTH": 1, "EAST": 2, "WEST": 1}
         else:  # NORMAL_BALANCED
             target_counts = {"NORTH": 5, "SOUTH": 4, "EAST": 6, "WEST": 5}
 
         for arm, count in target_counts.items():
-            # Place vehicles in neat lanes back from the stop line
-            lane_cursor = [0.41, 0.39]
+            # Place vehicles in neat lanes back from the stop line (respecting VEHICLE_MIN_GAP)
+            lane_cursor = [0.43, 0.42]
             for idx in range(count):
                 lane = idx % 2
                 if scenario_id == "IT_CORRIDOR_PEAK" and arm == "WEST" and idx in (0, 1):
@@ -382,12 +391,14 @@ class TrafficSimulator:
                 else:
                     vtype = self._pick_vehicle_type(scenario_id)
 
-                gap = VEHICLE_MIN_GAP[vtype] + 0.008
                 pos = lane_cursor[lane]
                 if pos < 0.03:
                     continue
-                self._spawn_vehicle(arm=arm, vtype=vtype, lane=lane, progress=pos)
-                lane_cursor[lane] -= gap
+                spawned = self._spawn_vehicle(arm=arm, vtype=vtype, lane=lane, progress=pos)
+                if spawned is not None:
+                    lane_cursor[lane] -= VEHICLE_MIN_GAP[vtype] + 0.004
+                else:
+                    lane_cursor[lane] -= 0.065
 
     def _spawn_intersection_jam(self) -> None:
         """Inject stalled gridlock vehicles inside middle intersection box [0.46..0.62]."""

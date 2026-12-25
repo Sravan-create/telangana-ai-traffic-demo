@@ -7,6 +7,7 @@ import base64
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import time
@@ -25,6 +26,7 @@ from app.config import (
     JUNCTION_NAME,
     OPPOSITE_ARM,
     RBAC_ROLES,
+    SAMPLE_VIDEOS_DIR,
     SCENARIO_IDS,
     get_role_permissions,
 )
@@ -164,8 +166,15 @@ class EngineRuntime:
         self._j2_last_camera_feeds: dict[str, str] = {}
         self._prev_vip_alert: bool = False
         self._prev_jam_alert: bool = False
+        self._prev_spillback_alert: bool = False
+        self._last_corridor_arb_at: float = 0.0
         self._handed_off_ambulance_ids: set[str] = set()
         self._ignored_non_corridor_amb_ids: set[str] = set()
+
+        self._showcase_cap: Any = None
+        self._showcase_frame_idx: int = 0
+        self._showcase_total_frames: int = 0
+        self._showcase_lock = asyncio.Lock()
 
         self.ws_clients: dict[WebSocket, asyncio.Queue[str]] = {}
         self._tasks: list[asyncio.Task[Any]] = []
@@ -367,11 +376,7 @@ class EngineRuntime:
                     a_arm = str(amb.get("arm", ""))
                     a_prog = float(amb.get("progress", 0.0))
                     if self.connector.is_corridor_arm(a_arm):
-                        if (
-                            self.simulator.active_scenario == "DUAL_AMBULANCE"
-                            and a_prog >= 0.56
-                            and aid not in self._handed_off_ambulance_ids
-                        ):
+                        if a_prog >= 0.56 and aid not in self._handed_off_ambulance_ids:
                             self._handed_off_ambulance_ids.add(aid)
                             handoff_triggered = True
                             self.simulator_j2.spawn_corridor_ambulance(
@@ -453,6 +458,23 @@ class EngineRuntime:
             j2_vehicles_sim = self.simulator_j2.sync_with_detections(j2_arm_stats, j2_colors)
             self._j2_last_frames_bgr = j2_frames_bgr
 
+            j2_spillback_arm = (
+                self.connector.j2_arm
+                if (self.connector.connected and self.signal_fsm.intersection_blocked)
+                else None
+            )
+            spillback_now = j2_spillback_arm is not None
+            if spillback_now and not self._prev_spillback_alert:
+                self.failover_manager._add_alert(
+                    tier=self.failover_manager.active_tier,
+                    severity="degraded",
+                    message=(
+                        f"CORRIDOR SPILLBACK HOLD: J1 jammed — holding J2.{j2_spillback_arm} RED "
+                        "while serving J2 cross-traffic."
+                    ),
+                )
+            self._prev_spillback_alert = spillback_now
+
             j2_fsm_out = await self.signal_fsm_j2.step(
                 dt=dt,
                 arm_stats=j2_arm_stats,
@@ -465,6 +487,7 @@ class EngineRuntime:
                 ambulance_progress=j2_sim_out.get("ambulance_progress"),
                 vip_active=self.simulator_j2.vip_corridor_active,
                 junction_blocked=bool(j2_sim_out.get("junction_blocked", False)),
+                spillback_hold_arm=j2_spillback_arm,
             )
 
             failover_info = self.failover_manager.status_payload()
@@ -477,7 +500,29 @@ class EngineRuntime:
                 active_tier=failover_info["active_tier"],
             )
 
-            # --- 2-Crossroad Corridor Connector Coordination ---
+            # --- 2-Crossroad Corridor Connector Coordination + 8-Signal LLM Arbitration ---
+            now_mono = time.monotonic()
+            need_arb = (
+                self._last_corridor_arb_at == 0.0
+                or (now_mono - self._last_corridor_arb_at) >= 1.0
+                or handoff_triggered
+                or j2_emerg_changed
+                or spillback_now != (self.connector.sync_status == "SPILLBACK_HOLD")
+            )
+            if need_arb:
+                await self.connector.arbitrate_8_signals(
+                    j1_stats=arm_stats,
+                    j2_stats=j2_arm_stats,
+                    j1_last_5=list(self.signal_fsm.last_5_signals),
+                    j2_last_5=list(self.signal_fsm_j2.last_5_signals),
+                    j1_fsm=self.signal_fsm,
+                    j2_fsm=self.signal_fsm_j2,
+                    vlm_brain=self.vlm_brain,
+                    current_timestamp=_utc_iso(),
+                    simulate_stall=self.simulator.vlm_stall_simulated,
+                )
+                self._last_corridor_arb_at = now_mono
+
             connector_state = self.connector.step(
                 j1_fsm=self.signal_fsm,
                 j2_fsm=self.signal_fsm_j2,
@@ -637,6 +682,7 @@ async def lifespan(_app: FastAPI):
     """Initialize SQLite, CoreML M4 ANE detector, MLX VLM brain, simulator, FSM, and background loops."""
     runtime._stop_event = asyncio.Event()
     runtime._state_lock = asyncio.Lock()
+    runtime._showcase_lock = asyncio.Lock()
     init_db()
     runtime.profiles = load_profile_configs()
     runtime.active_profile = get_active_profile()
@@ -764,6 +810,9 @@ async def lifespan(_app: FastAPI):
             runtime.simulator.close()
         if runtime.simulator_j2 is not None:
             runtime.simulator_j2.close()
+        if runtime._showcase_cap is not None:
+            runtime._showcase_cap.release()
+            runtime._showcase_cap = None
         logger.info("ICCC Autonomous Signal Server shut down cleanly.")
 
 
@@ -832,6 +881,8 @@ async def trigger_scenario(
     async with runtime._state_lock:
         runtime._handed_off_ambulance_ids.clear()
         runtime._ignored_non_corridor_amb_ids.clear()
+        runtime._j2_last_arm_stats.clear()
+        runtime._last_corridor_arb_at = 0.0
         if scenario_id == "CONNECTORS_2_CROSSROADS":
             runtime.connector.configure(connected=True)
 
@@ -860,7 +911,11 @@ async def trigger_scenario(
                 else scenario_id
             )
             j2_colors = runtime.signal_fsm_j2.current_arm_colors()
-            runtime.simulator_j2.set_scenario(j2_scenario, signal_colors=j2_colors)
+            runtime.simulator_j2.set_scenario(
+                j2_scenario,
+                signal_colors=j2_colors,
+                corridor_arm=runtime.connector.j2_arm if runtime.connector.connected else None,
+            )
             if j2_scenario in ("NORMAL_BALANCED", "IT_CORRIDOR_PEAK", "LOW_VOLUME_VLM_EDGE", "EQUAL_VOLUME_TIE"):
                 runtime.signal_fsm_j2.reset_fairness_state()
             if j2_scenario in ("LOW_VOLUME_VLM_EDGE", "IT_CORRIDOR_PEAK", "EQUAL_VOLUME_TIE") and runtime.signal_fsm_j2.phase == "GREEN":
@@ -898,6 +953,7 @@ async def trigger_scenario(
     )
 
     # Step once immediately so telemetry & emergency overrides reflect right away
+    runtime._last_corridor_arb_at = 0.0
     latest = await runtime.step_once(dt=0.1)
     await runtime.broadcast_telemetry(latest)
 
@@ -1098,6 +1154,7 @@ async def update_connector(
             active_tier=runtime.failover_manager.active_tier if runtime.failover_manager else "TIER_1",
         )
 
+    runtime._last_corridor_arb_at = 0.0
     latest = await runtime.step_once(dt=0.1)
     await runtime.broadcast_telemetry(latest)
 
@@ -1218,18 +1275,24 @@ async def per_signal_vlm_decide(
     )
 
     if hasattr(runtime.vlm_brain, "decide_for_signal"):
-        res = await runtime.vlm_brain.decide_for_signal(
-            junction_id=canon_jid,
-            active_arm=arm_upper,
-            tied_arms=tied_arms,
-            arm_summaries=arm_summaries,
-            frames_bgr=frames_bgr,
-            red_wait_sec={a: round(float(target_fsm.red_wait_sec.get(a, 0.0)), 2) for a in ARMS},
-            last_4_greens=list(target_fsm.last_4_greens),
-            config=target_fsm.config,
-            trigger=body.trigger,
-            simulate_stall=sim_stall,
-        )
+        vlm_kwargs: dict[str, Any] = {
+            "junction_id": canon_jid,
+            "active_arm": arm_upper,
+            "tied_arms": tied_arms,
+            "arm_summaries": arm_summaries,
+            "frames_bgr": frames_bgr,
+            "red_wait_sec": {a: round(float(target_fsm.red_wait_sec.get(a, 0.0)), 2) for a in ARMS},
+            "last_4_greens": list(target_fsm.last_4_greens),
+            "config": target_fsm.config,
+            "trigger": body.trigger,
+            "simulate_stall": sim_stall,
+        }
+        sig_params = inspect.signature(runtime.vlm_brain.decide_for_signal).parameters
+        if "last_5_signals" in sig_params:
+            vlm_kwargs["last_5_signals"] = list(target_fsm.last_5_signals)
+        if "current_timestamp" in sig_params:
+            vlm_kwargs["current_timestamp"] = _utc_iso()
+        res = await runtime.vlm_brain.decide_for_signal(**vlm_kwargs)
     else:
         legacy = await runtime.vlm_brain.decide(
             arm_summaries=arm_summaries,
@@ -1310,6 +1373,55 @@ async def per_signal_vlm_decide(
         f"{out_payload['endpoint']} -> {rec_arm} ({out_payload['duration_sec']}s, trigger={out_payload['trigger']})",
     )
     return out_payload
+
+
+@app.get("/api/yolo_showcase/frame")
+async def get_yolo_showcase_frame() -> dict[str, Any]:
+    """Stream one frame from Gemini reference_video.mp4 with live M4 ANE YOLOv11n detections & DPDP blur."""
+    if runtime.detector is None:
+        raise HTTPException(status_code=503, detail="NPUVehicleDetector not initialized.")
+
+    ref_path = SAMPLE_VIDEOS_DIR / "reference_video.mp4"
+    if not ref_path.exists():
+        raise HTTPException(status_code=404, detail=f"Reference video not found: {ref_path}")
+
+    async with runtime._showcase_lock:
+        if runtime._showcase_cap is None or not runtime._showcase_cap.isOpened():
+            cap = cv2.VideoCapture(str(ref_path))
+            if not cap.isOpened():
+                raise HTTPException(status_code=500, detail=f"Failed to open reference video: {ref_path}")
+            runtime._showcase_cap = cap
+            runtime._showcase_total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+            runtime._showcase_frame_idx = 0
+
+        cap = runtime._showcase_cap
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            runtime._showcase_frame_idx = 0
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise HTTPException(status_code=500, detail="Failed to decode reference_video.mp4 frame.")
+
+        current_idx = runtime._showcase_frame_idx
+        total_frames = runtime._showcase_total_frames
+        runtime._showcase_frame_idx = (runtime._showcase_frame_idx + 1) % max(1, total_frames)
+
+    if frame.shape[0] != 480 or frame.shape[1] != 854:
+        frame = cv2.resize(frame, (854, 480))
+
+    det = await asyncio.to_thread(runtime.detector.detect_and_mask, "SHOWCASE", frame, None)
+    return {
+        "frame_b64": det["masked_jpeg_b64"],
+        "vehicle_count": int(det["vehicle_count"]),
+        "pcu_score": float(det["pcu_score"]),
+        "counts_by_type": det["counts_by_type"],
+        "inference_ms": float(det["inference_ms"]),
+        "compute_unit": str(det["compute_unit"]),
+        "frame_index": int(current_idx),
+        "total_frames": int(total_frames),
+        "source": "reference_video.mp4",
+    }
 
 
 @app.get("/api/decisions")

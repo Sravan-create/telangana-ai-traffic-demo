@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Brain,
+  Clock,
   Cpu,
   Filter,
   Globe,
@@ -13,6 +14,7 @@ import {
   RolePermissions,
   ScenarioId,
   TelemetryPayload,
+  formatShortTime,
 } from '../types';
 
 interface LlmsBrainViewProps {
@@ -217,6 +219,50 @@ export const LlmsBrainView: React.FC<LlmsBrainViewProps> = ({
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Last-5 Timestamped Signal History Window Sent to MLX VLM */}
+      <div className="enterprise-card p-4">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="h-4 w-4 text-blue-600" />
+            <h2 className="text-sm font-semibold text-slate-900">
+              Last-5 Timestamped Signal History (LLM Context Window)
+            </h2>
+          </div>
+          <span className="font-mono text-xs text-slate-500">
+            Last 4 Greens: {telemetry.decision.last_4_greens.join(' → ')}
+          </span>
+        </div>
+
+        {(telemetry.decision.last_5_signals?.length ?? 0) > 0 ? (
+          <div
+            data-testid="llms-last-5-history"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5"
+          >
+            {telemetry.decision.last_5_signals?.slice(-5).map((entry, idx) => (
+              <div
+                key={`${entry.arm}-${entry.timestamp}-${idx}`}
+                className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 font-mono text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-blue-700">{entry.arm}</span>
+                  <span className="text-[11px] text-slate-500">
+                    {formatShortTime(entry.timestamp)}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[11px] text-slate-700">
+                  <span className="font-semibold">{entry.vehicle_count} veh</span>
+                  <span>{typeof entry.pcu === 'number' ? `${entry.pcu.toFixed(1)} PCU` : '—'}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-500">
+            Waiting for live signal cycles to populate Last-5 timestamped entries.
+          </div>
+        )}
       </div>
 
       {/* 4 Live Per-Signal VLM Endpoints */}

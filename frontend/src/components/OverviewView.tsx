@@ -20,6 +20,7 @@ import {
   SCENARIO_META,
   ScenarioId,
   TelemetryPayload,
+  formatShortTime,
 } from '../types';
 import { IntersectionCanvas } from './IntersectionCanvas';
 import { TelemetryPanel } from './TelemetryPanel';
@@ -204,11 +205,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       ) : (
         <div className="flex flex-1 min-h-0 flex-col gap-3.5">
-          {/* Corridor Bridge Banner */}
-          <div className="enterprise-card shrink-0 border-l-4 border-l-blue-600 px-4 py-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-1 font-mono text-xs font-semibold text-blue-700">
+          {/* Corridor Bridge Banner + 8-Signal LLM Summary */}
+          <div className="enterprise-card shrink-0 border-l-4 border-l-blue-600 px-3.5 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-0.5 font-mono text-xs font-semibold text-blue-700">
                   <GitCompareArrows className="h-3.5 w-3.5" />
                   {connector.link_id}
                 </span>
@@ -223,16 +224,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <span>J2.{connector.junction_2.arm}</span>
                 </div>
 
-                <span className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-blue-700">
+                <span className="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-bold text-blue-700">
                   First: {connector.effective_first}
                 </span>
 
-                <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-600">
+                <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-600">
                   Offset: <strong className="text-slate-900">{connector.travel_offset_sec}s</strong>
                 </span>
 
                 <span
-                  className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold ${syncBadgeTone}`}
+                  className={`rounded-full border px-2 py-0.5 font-mono text-[11px] font-semibold ${syncBadgeTone}`}
                 >
                   {connector.sync_status}
                 </span>
@@ -241,19 +242,53 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate('connectors')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-700"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-blue-700"
               >
                 <Sliders className="h-3.5 w-3.5" />
                 Manage Connector
               </button>
             </div>
-            <p className="mt-1 truncate text-xs text-slate-500">
-              {connector.arbitration_reason}
-            </p>
+
+            {(() => {
+              const cd = connector.corridor_decision;
+              const j1Green = cd?.j1_green || j1.signal_state.active_arm;
+              const j2Green = cd?.j2_green || j2.signal_state.active_arm;
+              const redCount = cd?.red_arms?.length ?? 6;
+              const cdTime = cd?.timestamp ? formatShortTime(cd.timestamp) : null;
+              const all8Entries = cd?.all_8_counts ? Object.entries(cd.all_8_counts) : [];
+              return (
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-1.5 font-mono text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-bold text-emerald-700">
+                      J1 GREEN: {j1Green}
+                    </span>
+                    <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-bold text-emerald-700">
+                      J2 GREEN: {j2Green}
+                    </span>
+                    <span className="rounded bg-rose-50 border border-rose-200 px-1.5 py-0.5 font-bold text-rose-700">
+                      {redCount} ARMS RED
+                    </span>
+                    {cdTime && (
+                      <span className="text-slate-500">@ {cdTime}</span>
+                    )}
+                  </div>
+                  <div className="truncate text-slate-500 max-w-full xl:max-w-[58%]">
+                    {all8Entries.length > 0
+                      ? all8Entries
+                          .map(([k, v]) => {
+                            const cnt = typeof v === 'number' ? v : (v?.vehicle_count ?? 0);
+                            return `${k.replace('NORTH', 'N').replace('SOUTH', 'S').replace('EAST', 'E').replace('WEST', 'W')}:${cnt}`;
+                          })
+                          .join(' ')
+                      : connector.arbitration_reason}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
-          {/* Dual Crossroads Side-by-Side */}
-          <div className="grid flex-1 min-h-0 grid-cols-1 gap-3 xl:grid-cols-2 xl:grid-rows-[minmax(0,1fr)]">
+          {/* Dual Crossroads Side-by-Side with Visual Connecting Road Bridge */}
+          <div className="grid flex-1 min-h-0 grid-cols-1 gap-2.5 xl:grid-cols-[minmax(0,1fr)_136px_minmax(0,1fr)] xl:grid-rows-[minmax(0,1fr)]">
             <div className="flex h-full min-h-0 flex-col gap-2 min-w-0 overflow-hidden">
               <div className="flex-1 min-h-0 overflow-hidden">
                 <IntersectionCanvas
@@ -281,6 +316,79 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </span>
               </div>
             </div>
+
+            {/* Horizontal Road-Link Connector Bridge Between J1 & J2 */}
+            {(() => {
+              const isSpillback =
+                connector.sync_status === 'SPILLBACK_HOLD' ||
+                Boolean(j1.signal_state.intersection_blocked);
+              const flowLeft = connector.effective_first === 'J2';
+              const cd = connector.corridor_decision;
+              return (
+                <div
+                  data-testid="corridor-visual-bridge"
+                  className={`enterprise-card flex flex-row xl:flex-col items-center justify-between xl:justify-center gap-2 p-2.5 text-center ${
+                    isSpillback
+                      ? 'border-amber-300 bg-amber-50/75'
+                      : 'border-blue-200 bg-blue-50/45'
+                  }`}
+                >
+                  <span
+                    className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold ${
+                      isSpillback
+                        ? 'border-amber-300 bg-amber-100 text-amber-900 animate-pulse'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    {isSpillback ? 'SPILLBACK HOLD' : 'GREEN WAVE'}
+                  </span>
+
+                  {/* Mini Asphalt Connecting Road Segment */}
+                  <div className="relative h-11 w-32 xl:w-full overflow-hidden rounded-lg border border-slate-400/50 bg-[#334155] shadow-inner">
+                    <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 border-t border-dashed border-amber-300/80" />
+                    <div className="absolute inset-x-0 top-2.5 border-t border-dashed border-slate-200/40" />
+                    <div className="absolute inset-x-0 bottom-2.5 border-t border-dashed border-slate-200/40" />
+
+                    {isSpillback ? (
+                      <div className="absolute inset-0 flex items-center justify-center bg-rose-950/35">
+                        <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[9px] font-extrabold text-white">
+                          J1 JAM HOLD
+                        </span>
+                      </div>
+                    ) : (
+                      <>
+                        <span
+                          className={`absolute top-2 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399] ${
+                            flowLeft ? 'animate-corridor-left' : 'animate-corridor-right'
+                          }`}
+                        />
+                        <span
+                          style={{ animationDelay: '0.55s' }}
+                          className={`absolute bottom-2 h-2 w-2 rounded-full bg-emerald-300 shadow-[0_0_6px_#6ee7b7] ${
+                            flowLeft ? 'animate-corridor-left' : 'animate-corridor-right'
+                          }`}
+                        />
+                        <span
+                          style={{ animationDelay: '1.1s' }}
+                          className={`absolute top-2 h-2 w-2 rounded-full bg-cyan-300 shadow-[0_0_6px_#67e8f9] ${
+                            flowLeft ? 'animate-corridor-left' : 'animate-corridor-right'
+                          }`}
+                        />
+                      </>
+                    )}
+                  </div>
+
+                  <div className="font-mono text-[10.5px] font-bold text-slate-800 leading-tight">
+                    <div>
+                      J1.{connector.junction_1.arm} {flowLeft ? '←' : '→'} J2.{connector.junction_2.arm}
+                    </div>
+                    <div className="mt-0.5 text-[10px] font-semibold text-slate-500">
+                      8-Sig: {cd?.j1_green || j1.signal_state.active_arm}/{cd?.j2_green || j2.signal_state.active_arm}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="flex h-full min-h-0 flex-col gap-2 min-w-0 overflow-hidden">
               <div className="flex-1 min-h-0 overflow-hidden">

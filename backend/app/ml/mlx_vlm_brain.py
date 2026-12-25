@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -162,6 +163,10 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return float(val)
     except (TypeError, ValueError):
         return default
+
+
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 class MLXVLMBrain:
@@ -450,6 +455,39 @@ class MLXVLMBrain:
         return normalized
 
     @staticmethod
+    def _normalize_last_5_signals(
+        last_5_signals: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for item in (last_5_signals or [])[-5:]:
+            if not isinstance(item, dict):
+                continue
+            arm = ARM_SHORT_MAP.get(str(item.get("arm", "")).upper().strip(), "")
+            if arm not in ARMS:
+                continue
+            normalized.append(
+                {
+                    "arm": arm,
+                    "vehicle_count": _safe_int(item.get("vehicle_count", item.get("vehicles", 0)), 0),
+                    "pcu": round(_safe_float(item.get("pcu", item.get("pcu_score", 0.0)), 0.0), 2),
+                    "timestamp": str(item.get("timestamp", "") or ""),
+                    "duration_sec": _safe_int(item.get("duration_sec", 25), 25),
+                    "red_wait_sec": round(_safe_float(item.get("red_wait_sec", 0.0), 0.0), 2),
+                }
+            )
+        return normalized
+
+    @staticmethod
+    def _last_served_timestamps(norm_last_5: list[dict[str, Any]]) -> dict[str, str]:
+        timestamps = {arm: "" for arm in ARMS}
+        for entry in norm_last_5:
+            arm = entry["arm"]
+            ts = entry.get("timestamp", "")
+            if arm in timestamps and ts:
+                timestamps[arm] = ts
+        return timestamps
+
+    @staticmethod
     def _resolve_eligible_arms(
         norm_active: str,
         tied_arms: list[str] | None,
@@ -515,11 +553,14 @@ class MLXVLMBrain:
         green_counts: dict[str, int],
         metrics: dict[str, dict[str, Any]],
         norm_last_4: list[str],
+        norm_last_5: list[dict[str, Any]],
+        current_timestamp: str,
         min_green: int,
         max_green: int,
         trigger: str,
     ) -> str:
         path_ctx = self._signal_path_context(junction_id, active_arm)
+        last_ts = self._last_served_timestamps(norm_last_5)
         compact_summary: dict[str, Any] = {}
         for arm in ARMS:
             m = metrics[arm]
@@ -532,6 +573,7 @@ class MLXVLMBrain:
                 "red_wait_sec": m["red_wait_sec"],
                 "greens_in_last_4": green_counts.get(arm, 0),
                 "halted_cooldown": arm in halted_arms,
+                "last_green_timestamp": last_ts.get(arm, ""),
             }
 
         active_label = active_arm if active_arm in ARMS else "NONE"
@@ -539,12 +581,14 @@ class MLXVLMBrain:
             f"SYSTEM: You are the dedicated per-signal MLX VLM controller for "
             f"Junction {junction_id}, active path {active_label} ({path_ctx['corridor']}). "
             f"Conflicting perpendicular cross-axis: {path_ctx['cross_axis']}.\n"
+            f"Current Timestamp: {current_timestamp}\n"
             f"Trigger: {trigger} | Tied Arms: {json.dumps(tied_arms)} | "
             f"Eligible Non-Empty Arms: {json.dumps(eligible_arms)} | "
             f"Halted (>=2x in last_4_greens): {json.dumps(halted_arms)}\n"
             "Inspect the 2x2 junction camera mosaic (NORTH top-left, EAST top-right, "
             "SOUTH bottom-left, WEST bottom-right) and per-arm YOLO telemetry below.\n"
-            f"Telemetry: {json.dumps(compact_summary)}\n"
+            f"Current Arm Telemetry: {json.dumps(compact_summary)}\n"
+            f"Last-5 History (counts & timestamps): {json.dumps(norm_last_5)}\n"
             f"Recent greens (last 4): {json.dumps(norm_last_4)} (counts={json.dumps(green_counts)})\n"
             f"Allowed duration_sec range: [{min_green}, {max_green}].\n"
             "Strict Decision Rules:\n"
@@ -553,8 +597,9 @@ class MLXVLMBrain:
             "and excluded unless all waiting arms are on cooldown or it is the sole busy arm.\n"
             f"3) Pick green_arm ONLY from eligible non-empty waiting arms {json.dumps(eligible_arms)} "
             f"(never select an empty 0-vehicle arm or {active_label} while waiting arms have traffic).\n"
-            "4) Prioritize the HEAVIEST volume/jammed arm (pcu, vehicles), breaking close ties by "
-            "LONGEST cumulative red_wait_sec and FEWEST recent greens, scaling duration_sec toward "
+            "4) Prioritize the HEAVIEST volume/jammed arm (pcu, vehicles); when waiting arms are "
+            "close or both low/light, prevent starvation by picking the arm with LONGEST red_wait_sec, "
+            "OLDEST last_green_timestamp, and FEWEST recent greens, scaling duration_sec toward "
             f"{max_green}s for heavy jams.\n"
             'Respond ONLY with a single JSON object: '
             '{"green_arm": "NORTH"|"SOUTH"|"EAST"|"WEST", "duration_sec": <int>, "reason": "<short reason>"}'
@@ -587,15 +632,26 @@ class MLXVLMBrain:
         metrics: dict[str, dict[str, Any]],
         visual_energy: dict[str, float],
         norm_last_4: list[str],
+        norm_last_5: list[dict[str, Any]],
+        current_timestamp: str,
         config: dict[str, Any],
         trigger: str,
         source_tag: str = "mlx_visual_fallback",
     ) -> dict[str, Any]:
-        """Deterministic high-volume fairness decision with 2-green halt cooldown and tie-breaking."""
+        """Deterministic high-volume fairness decision with 2-green halt, anti-starvation, and tie-breaking."""
         min_green = max(5, _safe_int(config.get("min_green", 10), 10))
         max_green = max(min_green, _safe_int(config.get("max_green", 35), 35))
         default_green = max(min_green, min(max_green, _safe_int(config.get("default_green", 25), 25)))
         max_skips = max(1, _safe_int(config.get("max_skips", 3), 3))
+        vlm_threshold = max(2, _safe_int(config.get("vlm_threshold", 6), 6))
+        last_ts = self._last_served_timestamps(norm_last_5)
+        ts_order = sorted({ts for ts in last_ts.values() if ts})
+
+        def _oldest_ts_rank(arm: str) -> int:
+            ts = last_ts.get(arm, "")
+            if not ts:
+                return len(ts_order) + 1  # Never served in last-5 -> highest priority (oldest)
+            return len(ts_order) - ts_order.index(ts)
 
         # 1. Emergency ambulance priority overrides cooldown across all non-empty arms
         for pool in (eligible_arms, list(ARMS)):
@@ -608,7 +664,7 @@ class MLXVLMBrain:
                         "reason": (
                             f"Emergency ambulance priority on {junction_id}/{arm} "
                             f"({metrics[arm]['vehicles']} veh, {metrics[arm]['pcu']:.1f} PCU; "
-                            f"last_4_count={green_counts[arm]}/4)."
+                            f"last_4_count={green_counts[arm]}/4 @ {current_timestamp})."
                         ),
                         "source": source_tag,
                     }
@@ -631,16 +687,15 @@ class MLXVLMBrain:
                 "reason": (
                     f"Starvation fairness guard selected {chosen_arm} after {skip_cnt} skips "
                     f"(red_wait={rwait:.1f}s, {m['pcu']:.1f} PCU, recent_greens={green_counts[chosen_arm]}/4, "
-                    f"halted=[{halted_desc}]) for {dur}s."
+                    f"halted=[{halted_desc}] @ {current_timestamp}) for {dur}s."
                 ),
                 "source": source_tag,
             }
 
         last_arm = norm_last_4[-1] if norm_last_4 else None
-        eligible_vehs = [metrics[a]["vehicles"] for a in eligible_arms]
-        any_waiting = any(v > 0 for v in eligible_vehs)
+        waiting_eligible = [arm for arm in eligible_arms if metrics[arm]["vehicles"] > 0]
 
-        if not any_waiting:
+        if not waiting_eligible:
             idx = (ARMS.index(last_arm) + 1) % len(ARMS) if last_arm in ARMS else 0
             chosen_arm = ARMS[idx]
             if chosen_arm not in eligible_arms:
@@ -648,28 +703,42 @@ class MLXVLMBrain:
             return {
                 "green_arm": chosen_arm,
                 "duration_sec": min_green,
-                "reason": f"All approaches clear at {junction_id}; allocating minimum {min_green}s cycle to {chosen_arm}.",
+                "reason": f"All approaches clear at {junction_id}; allocating minimum {min_green}s cycle to {chosen_arm} @ {current_timestamp}.",
                 "source": source_tag,
             }
 
-        # 3. Prioritize heaviest volume/jammed eligible arm, breaking close ties by longest red_wait_sec & fewest recent greens
+        # 3. Prioritize heaviest volume/jammed eligible arm; prevent starvation when multiple waiting arms are low/light
         best_vol_arm = max(
-            eligible_arms,
+            waiting_eligible,
             key=lambda a: (metrics[a]["pcu"], metrics[a]["vehicles"]),
         )
         ref_pcu = metrics[best_vol_arm]["pcu"]
         ref_veh = metrics[best_vol_arm]["vehicles"]
-        contenders = [
-            arm
-            for arm in eligible_arms
-            if (ref_pcu - metrics[arm]["pcu"] <= 1.5 and abs(ref_veh - metrics[arm]["vehicles"]) <= 1)
-        ]
 
-        def _contender_rank(arm: str) -> tuple[float, int, int, float, int]:
+        is_low_light_multi = (
+            len(waiting_eligible) >= 2
+            and ref_veh <= vlm_threshold
+            and ref_pcu <= float(vlm_threshold) + 1.5
+            and any(
+                metrics[a]["red_wait_sec"] > 0.0 or last_ts.get(a, "") != last_ts.get(best_vol_arm, "")
+                for a in waiting_eligible
+            )
+        )
+        if is_low_light_multi:
+            contenders = list(waiting_eligible)
+        else:
+            contenders = [
+                arm
+                for arm in waiting_eligible
+                if (ref_pcu - metrics[arm]["pcu"] <= 1.5 and abs(ref_veh - metrics[arm]["vehicles"]) <= 1)
+            ]
+
+        def _contender_rank(arm: str) -> tuple[float, int, int, int, float, int]:
             m = metrics[arm]
             vis = visual_energy.get(arm, 0.0)
             return (
                 round(m["red_wait_sec"], 2),
+                _oldest_ts_rank(arm),
                 -green_counts[arm],
                 0 if arm == last_arm else 1,
                 round(m["pcu"] + min(1.5, vis * 0.03) + m["skips"] * 0.5, 3),
@@ -701,13 +770,13 @@ class MLXVLMBrain:
                 f"Per-signal VLM fairness tie-break ({norm_active or 'JUNCTION'} -> {chosen_arm}) "
                 f"among [{tied_label}]: selected {chosen_arm} ({m['vehicles']} veh / {m['pcu']:.1f} PCU{mix_desc}, "
                 f"red_wait={m['red_wait_sec']:.1f}s, last_4_greens={green_counts[chosen_arm]}/4, "
-                f"halted=[{halted_desc}]) for {dur}s."
+                f"halted=[{halted_desc}] @ {current_timestamp}) for {dur}s."
             )
         else:
             reason = (
                 f"High-volume jam clearance selected {chosen_arm}: {m['vehicles']} veh / {m['pcu']:.1f} PCU{mix_desc} "
                 f"(red_wait={m['red_wait_sec']:.1f}s, last_4_greens={green_counts[chosen_arm]}/4, "
-                f"halted=[{halted_desc}]) scaled to {dur}s."
+                f"halted=[{halted_desc}] @ {current_timestamp}) scaled to {dur}s."
             )
         return {
             "green_arm": chosen_arm,
@@ -789,20 +858,25 @@ class MLXVLMBrain:
         config: dict[str, Any],
         trigger: str = "VLM_TIE_BREAK",
         simulate_stall: bool = False,
+        last_5_signals: list[dict[str, Any]] | None = None,
+        current_timestamp: str | None = None,
     ) -> dict[str, Any]:
-        """Path-specific MLX VLM signal decision enforcing 700ms SLA and longest-wait tie-breaking."""
+        """Path-specific MLX VLM signal decision enforcing 700ms SLA, 2-green halt, and last-5 history."""
         t0 = time.perf_counter()
         jid = str(junction_id or "HYD-ICCC-04").strip()
         norm_active = str(active_arm or "").upper().strip()
         display_active = norm_active if norm_active in ARMS else "NORTH"
         endpoint = f"/api/v1/signals/{jid}/{display_active.lower()}/decide"
+        current_ts = str(current_timestamp or "").strip() or _utc_iso_now()
 
         min_green = max(5, _safe_int(config.get("min_green", 10), 10))
         max_green = max(min_green, _safe_int(config.get("max_green", 35), 35))
         timeout_sec = max(0.05, self.timeout_ms / 1000.0)
 
         metrics = self._extract_arm_metrics(arm_summaries, red_wait_sec)
-        norm_last_4 = self._normalize_recent_greens(last_4_greens)
+        norm_last_5 = self._normalize_last_5_signals(last_5_signals)
+        effective_last_4 = last_4_greens if last_4_greens else [item["arm"] for item in norm_last_5[-4:]]
+        norm_last_4 = self._normalize_recent_greens(effective_last_4)
         eligible_arms, halted_arms, green_counts = self._resolve_eligible_arms(
             norm_active, tied_arms, metrics, norm_last_4
         )
@@ -818,6 +892,8 @@ class MLXVLMBrain:
             metrics=metrics,
             visual_energy=visual_energy,
             norm_last_4=norm_last_4,
+            norm_last_5=norm_last_5,
+            current_timestamp=current_ts,
             config=config,
             trigger=trigger,
         )
@@ -839,6 +915,8 @@ class MLXVLMBrain:
                 "source": decision_dict["source"],
                 "timed_out": timed_out,
                 "error": error,
+                "last_5_signals": norm_last_5,
+                "current_timestamp": current_ts,
             }
 
         # Simulated VLM stall path: exercises hard 700ms timeout guard within <1s wall time.
@@ -865,6 +943,8 @@ class MLXVLMBrain:
                 green_counts=green_counts,
                 metrics=metrics,
                 norm_last_4=norm_last_4,
+                norm_last_5=norm_last_5,
+                current_timestamp=current_ts,
                 min_green=min_green,
                 max_green=max_green,
                 trigger=trigger,
@@ -917,6 +997,8 @@ class MLXVLMBrain:
                 green_counts=green_counts,
                 metrics=metrics,
                 norm_last_4=norm_last_4,
+                norm_last_5=norm_last_5,
+                current_timestamp=current_ts,
                 min_green=min_green,
                 max_green=max_green,
                 trigger=trigger,
@@ -952,6 +1034,271 @@ class MLXVLMBrain:
         # Deterministic visual-mosaic fallback when HF weights are not cached locally
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return _format_result(fallback_decision, latency_ms=elapsed_ms)
+
+    def _build_corridor_8_prompt(
+        self,
+        all_8_counts: dict[str, dict[str, Any]],
+        j1_last_5: list[dict[str, Any]],
+        j2_last_5: list[dict[str, Any]],
+        connector_cfg: dict[str, Any],
+        current_ts: str,
+        j1_blocked: bool,
+        j2_link_arm: str,
+        j1_link_arm: str,
+    ) -> str:
+        return (
+            "SYSTEM: You are the 8-Signal Dual-Crossroad Corridor AI Arbitrator for "
+            "J1 (HYD-ICCC-04 Gachibowli) <-> J2 (HYD-ICCC-05 Cyber Towers).\n"
+            f"Current Timestamp: {current_ts}\n"
+            f"Corridor Link: J1.{j1_link_arm} <-> J2.{j2_link_arm} | "
+            f"priority_mode={connector_cfg.get('priority_mode', 'AI_AUTO')} | "
+            f"green_wave_active={bool(connector_cfg.get('green_wave_active', True))} | "
+            f"spillback_guard={bool(connector_cfg.get('spillback_guard', True))} | "
+            f"j1_blocked={j1_blocked}\n"
+            f"All 8 Signals (J1.NORTH..WEST, J2.NORTH..WEST): {json.dumps(all_8_counts)}\n"
+            f"J1 Last-5 History: {json.dumps(j1_last_5)}\n"
+            f"J2 Last-5 History: {json.dumps(j2_last_5)}\n"
+            "Rules: 1) If j1_blocked is true, set j1_green='ALL_RED' and NEVER choose j2_link_arm on J2 "
+            "(spillback guard). 2) Otherwise choose 1 GREEN arm for J1 and 1 GREEN arm for J2, honoring "
+            "emergencies, >=2-green cooldowns, heaviest volume, longest red_wait_sec, and green-wave sync.\n"
+            'Respond ONLY with JSON: {"j1_green": "<ARM|ALL_RED>", "j2_green": "<ARM>", "reason": "<short reason>"}'
+        )
+
+    def _select_best_arm_from_last5(
+        self,
+        metrics: dict[str, dict[str, Any]],
+        norm_last_5: list[dict[str, Any]],
+        excluded_arms: set[str] | None = None,
+    ) -> tuple[str, list[str]]:
+        excluded = excluded_arms or set()
+        recent_4 = [item["arm"] for item in norm_last_5[-4:]]
+        green_counts = {arm: recent_4.count(arm) for arm in ARMS}
+        halted = {arm for arm in ARMS if green_counts[arm] >= 2}
+        last_ts = self._last_served_timestamps(norm_last_5)
+        ts_order = sorted({ts for ts in last_ts.values() if ts})
+
+        def _ts_rank(arm: str) -> int:
+            ts = last_ts.get(arm, "")
+            return (len(ts_order) + 1) if not ts else (len(ts_order) - ts_order.index(ts))
+
+        candidates = [arm for arm in ARMS if arm not in excluded]
+        if not candidates:
+            candidates = list(ARMS)
+
+        # Emergency priority first (respecting excluded spillback arms unless no other choice)
+        for arm in candidates:
+            if metrics[arm]["emergency"]:
+                return arm, sorted(halted)
+
+        waiting = [arm for arm in candidates if metrics[arm]["vehicles"] > 0 or metrics[arm]["pcu"] > 0.0]
+        if not waiting:
+            chosen = max(candidates, key=lambda a: (metrics[a]["red_wait_sec"], _ts_rank(a), -green_counts[a]))
+            return chosen, sorted(halted)
+
+        non_halted = [arm for arm in waiting if arm not in halted]
+        pool = non_halted if non_halted else waiting
+        best_vol = max(pool, key=lambda a: (metrics[a]["pcu"], metrics[a]["vehicles"]))
+        ref_pcu = metrics[best_vol]["pcu"]
+        ref_veh = metrics[best_vol]["vehicles"]
+
+        if ref_veh <= 6 and ref_pcu <= 7.5 and len(pool) >= 2:
+            contenders = pool
+        else:
+            contenders = [
+                arm
+                for arm in pool
+                if ref_pcu - metrics[arm]["pcu"] <= 1.5 and abs(ref_veh - metrics[arm]["vehicles"]) <= 1
+            ]
+
+        chosen = max(
+            contenders,
+            key=lambda a: (
+                round(metrics[a]["red_wait_sec"], 2),
+                _ts_rank(a),
+                -green_counts[a],
+                round(metrics[a]["pcu"], 2),
+                metrics[a]["vehicles"],
+            ),
+        )
+        return chosen, sorted(halted)
+
+    async def decide_corridor_8_signals(
+        self,
+        j1_arms: dict[str, dict[str, Any]],
+        j2_arms: dict[str, dict[str, Any]],
+        j1_last_5: list[dict[str, Any]],
+        j2_last_5: list[dict[str, Any]],
+        connector_cfg: dict[str, Any],
+        current_timestamp: str,
+        simulate_stall: bool = False,
+    ) -> dict[str, Any]:
+        """Jointly arbitrate all 8 signal sides (J1.NORTH..WEST & J2.NORTH..WEST) with spillback & green-wave guards."""
+        t0 = time.perf_counter()
+        current_ts = str(current_timestamp or "").strip() or _utc_iso_now()
+        timeout_sec = max(0.05, self.timeout_ms / 1000.0)
+
+        j1_metrics = self._extract_arm_metrics(j1_arms, None)
+        j2_metrics = self._extract_arm_metrics(j2_arms, None)
+        norm_j1_last_5 = self._normalize_last_5_signals(j1_last_5)
+        norm_j2_last_5 = self._normalize_last_5_signals(j2_last_5)
+
+        all_8_counts: dict[str, dict[str, Any]] = {}
+        for jid_key, metrics in (("J1", j1_metrics), ("J2", j2_metrics)):
+            for arm in ARMS:
+                m = metrics[arm]
+                all_8_counts[f"{jid_key}.{arm}"] = {
+                    "vehicle_count": m["vehicles"],
+                    "pcu": round(m["pcu"], 2),
+                    "red_wait_sec": m["red_wait_sec"],
+                    "emergency": m["emergency"],
+                }
+
+        cfg = connector_cfg or {}
+        j1_link_arm = ARM_SHORT_MAP.get(
+            str(cfg.get("j1_arm") or (cfg.get("junction_1") or {}).get("arm", "EAST")).upper().strip(),
+            "EAST",
+        )
+        j2_link_arm = ARM_SHORT_MAP.get(
+            str(cfg.get("j2_arm") or (cfg.get("junction_2") or {}).get("arm", "WEST")).upper().strip(),
+            "WEST",
+        )
+        j1_blocked = bool(
+            cfg.get("intersection_blocked")
+            or cfg.get("j1_intersection_blocked")
+            or cfg.get("j1_blocked")
+        )
+        spillback_guard = bool(cfg.get("spillback_guard", True))
+        green_wave_active = bool(cfg.get("green_wave_active", True)) and bool(cfg.get("connected", True))
+        priority_mode = str(cfg.get("priority_mode", "AI_AUTO")).upper().strip()
+
+        if j1_blocked:
+            j1_green = "ALL_RED"
+            excluded_j2 = {j2_link_arm} if spillback_guard else set()
+            j2_green, j2_halted = self._select_best_arm_from_last5(
+                j2_metrics, norm_j2_last_5, excluded_arms=excluded_j2
+            )
+            j1_halted = []
+            reason = (
+                f"J1 intersection jam detected at {current_ts}: holding J1 ALL_RED and enforcing "
+                f"spillback guard on J2.{j2_link_arm}; serving J2.{j2_green} cross-traffic "
+                f"({j2_metrics[j2_green]['vehicles']} veh / {j2_metrics[j2_green]['pcu']:.1f} PCU, "
+                f"halted={j2_halted or ['none']})."
+            )
+        else:
+            j1_green, j1_halted = self._select_best_arm_from_last5(j1_metrics, norm_j1_last_5)
+            j2_green, j2_halted = self._select_best_arm_from_last5(j2_metrics, norm_j2_last_5)
+
+            j1_has_emerg = any(j1_metrics[a]["emergency"] for a in ARMS)
+            j2_has_emerg = any(j2_metrics[a]["emergency"] for a in ARMS)
+            if green_wave_active and not j1_has_emerg and not j2_has_emerg:
+                j1_link_m = j1_metrics[j1_link_arm]
+                j2_link_m = j2_metrics[j2_link_arm]
+                j1_max_pcu = max(j1_metrics[a]["pcu"] for a in ARMS)
+                j2_max_pcu = max(j2_metrics[a]["pcu"] for a in ARMS)
+                # Coordinate corridor link arms when green-wave is competitive and neither link arm is halted/empty
+                if (
+                    j1_green == j1_link_arm
+                    and j2_link_m["vehicles"] > 0
+                    and j2_link_arm not in j2_halted
+                    and j2_link_m["pcu"] >= j2_max_pcu * 0.75
+                ):
+                    j2_green = j2_link_arm
+                elif (
+                    j2_green == j2_link_arm
+                    and j1_link_m["vehicles"] > 0
+                    and j1_link_arm not in j1_halted
+                    and j1_link_m["pcu"] >= j1_max_pcu * 0.75
+                ):
+                    j1_green = j1_link_arm
+
+            j1_m = j1_metrics[j1_green]
+            j2_m = j2_metrics[j2_green]
+            wave_note = (
+                f"green-wave synced ({j1_link_arm}->{j2_link_arm})"
+                if (green_wave_active and j1_green == j1_link_arm and j2_green == j2_link_arm)
+                else f"mode={priority_mode}"
+            )
+            reason = (
+                f"8-signal corridor arbitration ({wave_note} @ {current_ts}): "
+                f"J1.{j1_green} ({j1_m['vehicles']} veh/{j1_m['pcu']:.1f} PCU, wait={j1_m['red_wait_sec']:.1f}s) "
+                f"+ J2.{j2_green} ({j2_m['vehicles']} veh/{j2_m['pcu']:.1f} PCU, wait={j2_m['red_wait_sec']:.1f}s); "
+                f"6 remaining sides held RED."
+            )
+
+        def _build_red_arms(sel_j1: str, sel_j2: str) -> list[str]:
+            reds: list[str] = []
+            for arm in ARMS:
+                if sel_j1 == "ALL_RED" or arm != sel_j1:
+                    reds.append(f"J1.{arm}")
+            for arm in ARMS:
+                if sel_j2 == "ALL_RED" or arm != sel_j2:
+                    reds.append(f"J2.{arm}")
+            return reds
+
+        timed_out = False
+        error: str | None = None
+
+        if simulate_stall:
+            try:
+                await asyncio.wait_for(self._simulated_stall_wait(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                timed_out = True
+                error = "Simulated VLM stall (>700ms)"
+
+        elif self._status == "ready" and self._mlx_model is not None and self._mlx_processor is not None:
+            prompt = self._build_corridor_8_prompt(
+                all_8_counts=all_8_counts,
+                j1_last_5=norm_j1_last_5,
+                j2_last_5=norm_j2_last_5,
+                connector_cfg=cfg,
+                current_ts=current_ts,
+                j1_blocked=j1_blocked,
+                j2_link_arm=j2_link_arm,
+                j1_link_arm=j1_link_arm,
+            )
+            mosaic_pil, _ = self._build_mosaic_image({}, j1_arms)
+            loop = asyncio.get_running_loop()
+            try:
+                raw_text = await asyncio.wait_for(
+                    loop.run_in_executor(None, self._run_mlx_vlm_sync, mosaic_pil, prompt),
+                    timeout=timeout_sec,
+                )
+                parsed = _extract_json_object(raw_text)
+                if parsed:
+                    cand_j1 = str(parsed.get("j1_green", "")).upper().strip()
+                    cand_j2 = str(parsed.get("j2_green", "")).upper().strip()
+                    if j1_blocked:
+                        cand_j1 = "ALL_RED"
+                    valid_j1 = (cand_j1 == "ALL_RED" and j1_blocked) or (
+                        cand_j1 in ARMS and not j1_blocked and j1_metrics[cand_j1]["vehicles"] >= 0
+                    )
+                    valid_j2 = cand_j2 in ARMS and not (j1_blocked and spillback_guard and cand_j2 == j2_link_arm)
+                    if valid_j1 and valid_j2:
+                        j1_green = cand_j1
+                        j2_green = cand_j2
+                        if parsed.get("reason"):
+                            reason = str(parsed["reason"]).strip()
+            except asyncio.TimeoutError:
+                timed_out = True
+                error = f"MLX VLM 8-signal inference exceeded {self.timeout_ms}ms SLA"
+            except Exception as exc:
+                error = str(exc)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if timed_out:
+            elapsed_ms = max(elapsed_ms, float(self.timeout_ms) + 1.0)
+
+        return {
+            "j1_green": j1_green,
+            "j2_green": j2_green,
+            "red_arms": _build_red_arms(j1_green, j2_green),
+            "timestamp": current_ts,
+            "latency_ms": elapsed_ms,
+            "reason": reason,
+            "all_8_counts": all_8_counts,
+            "timed_out": timed_out,
+            "error": error,
+        }
 
     async def decide(
         self,

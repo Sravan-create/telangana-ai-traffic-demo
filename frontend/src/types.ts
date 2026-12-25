@@ -2,8 +2,9 @@ export type ArmId = 'NORTH' | 'SOUTH' | 'EAST' | 'WEST';
 export type JunctionId = 'J1' | 'J2';
 export type NavViewId =
   | 'overview'
-  | 'decisions'
   | 'connectors'
+  | 'decisions'
+  | 'yolo_demo'
   | 'policy';
 
 export const NAV_BREADCRUMBS: Record<
@@ -15,15 +16,20 @@ export const NAV_BREADCRUMBS: Record<
     title: 'Operations Dashboard',
     subtitle: 'Executive overview of autonomous traffic signal control & M4 NPU telemetry',
   },
-  decisions: {
-    group: 'Monitoring',
-    title: 'AI Decision Runs',
-    subtitle: 'Per-signal MLX VLM endpoints and autonomous phase decision trace',
-  },
   connectors: {
     group: 'Monitoring',
     title: 'Corridor Connectors',
-    subtitle: 'Dual-crossroad green-wave offset synchronization & AI priority arbitration',
+    subtitle: 'Dual-crossroad green-wave offset synchronization & 8-signal AI priority arbitration',
+  },
+  decisions: {
+    group: 'Monitoring',
+    title: 'AI Decision Runs',
+    subtitle: 'Per-signal MLX VLM endpoints, Last-5 timestamped trace & decision history',
+  },
+  yolo_demo: {
+    group: 'Monitoring',
+    title: 'YOLO Vision Demo',
+    subtitle: 'Live M4 Neural Engine YOLOv11n detections & DPDP masking on real Indian CCTV',
   },
   policy: {
     group: 'Configuration',
@@ -130,6 +136,15 @@ export interface SignalState {
   arms: Record<ArmId, ArmState>;
 }
 
+export interface Last5SignalEntry {
+  arm: string;
+  vehicle_count: number;
+  pcu?: number;
+  timestamp: string;
+  duration_sec?: number;
+  red_wait_sec?: number;
+}
+
 export interface DecisionState {
   mode: string;
   last_decision: {
@@ -138,6 +153,7 @@ export interface DecisionState {
     reason: string;
   };
   last_4_greens: string[];
+  last_5_signals?: Last5SignalEntry[];
   fairness_override: boolean;
   emergency_override: boolean;
   decided_at: string;
@@ -232,6 +248,19 @@ export interface ConnectorEndpoint {
   arm: ArmId;
 }
 
+export interface CorridorDecision {
+  j1_green: string;
+  j2_green: string;
+  red_arms: string[];
+  timestamp: string;
+  latency_ms?: number;
+  reason?: string;
+  all_8_counts?: Record<
+    string,
+    { vehicle_count?: number; pcu?: number; red_wait_sec?: number } | number
+  >;
+}
+
 export interface ConnectorState {
   connected: boolean;
   link_id: string;
@@ -244,6 +273,26 @@ export interface ConnectorState {
   spillback_guard: boolean;
   sync_status: ConnectorSyncStatus;
   arbitration_reason: string;
+  corridor_decision?: CorridorDecision | null;
+}
+
+export interface YoloShowcaseFrame {
+  frame_b64: string;
+  vehicle_count: number;
+  pcu_score: number;
+  counts_by_type: {
+    two_wheeler?: number;
+    auto_rickshaw?: number;
+    car?: number;
+    bus?: number;
+    ambulance?: number;
+    [key: string]: number | undefined;
+  };
+  inference_ms: number;
+  compute_unit: string;
+  frame_index: number;
+  total_frames: number;
+  source: string;
 }
 
 export interface ConnectorUpdateRequest {
@@ -695,6 +744,9 @@ function normalizeDecision(rawDecision?: Partial<DecisionState>, fallback?: Deci
     last_4_greens: Array.isArray(rawDecision?.last_4_greens)
       ? rawDecision.last_4_greens
       : base.last_4_greens,
+    last_5_signals: Array.isArray(rawDecision?.last_5_signals)
+      ? rawDecision.last_5_signals
+      : base.last_5_signals ?? [],
   };
 }
 
@@ -814,6 +866,15 @@ export function normalizeTelemetry(raw: Partial<TelemetryPayload>): TelemetryPay
     decision_history: Array.isArray(raw.decision_history) ? raw.decision_history : [],
     per_signal_endpoints: normalizePerSignalEndpoints(raw.per_signal_endpoints),
   };
+}
+
+export function formatShortTime(ts?: string): string {
+  if (!ts) return '--:--:--';
+  const tIdx = ts.indexOf('T');
+  if (tIdx !== -1 && ts.length >= tIdx + 9) {
+    return ts.slice(tIdx + 1, tIdx + 9);
+  }
+  return ts.slice(0, 8);
 }
 
 export function getWsUrlCandidates(): string[] {

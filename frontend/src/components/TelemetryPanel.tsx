@@ -20,6 +20,7 @@ import {
   SCENARIO_META,
   ScenarioId,
   TelemetryPayload,
+  formatShortTime,
 } from '../types';
 
 interface TelemetryPanelProps {
@@ -240,29 +241,55 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
                 </p>
               </div>
 
-              <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-200/80 pt-1.5">
-                <div className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
-                  <History className="h-3.5 w-3.5" />
-                  <span>Last 4:</span>
+              <div className="mt-2 space-y-1.5 border-t border-slate-200/80 pt-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                    <History className="h-3.5 w-3.5" />
+                    <span>Last 4:</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {decision.last_4_greens.slice(-4).map((arm, idx, arr) => {
+                      const short = ARM_SHORT[arm as ArmId] ?? arm.slice(0, 1);
+                      const isLatest = idx === arr.length - 1;
+                      return (
+                        <span
+                          key={`${arm}-${idx}`}
+                          className={`inline-flex h-5 min-w-5 items-center justify-center rounded border px-1.5 font-mono text-[11px] font-bold ${
+                            isLatest
+                              ? 'border-blue-200 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-white text-slate-600'
+                          }`}
+                        >
+                          {short}
+                        </span>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="flex items-center gap-1">
-                  {decision.last_4_greens.slice(-4).map((arm, idx, arr) => {
-                    const short = ARM_SHORT[arm as ArmId] ?? arm.slice(0, 1);
-                    const isLatest = idx === arr.length - 1;
-                    return (
-                      <span
-                        key={`${arm}-${idx}`}
-                        className={`inline-flex h-5 min-w-5 items-center justify-center rounded border px-1.5 font-mono text-[11px] font-bold ${
-                          isLatest
-                            ? 'border-blue-200 bg-blue-50 text-blue-700'
-                            : 'border-slate-200 bg-white text-slate-600'
-                        }`}
-                      >
-                        {short}
-                      </span>
-                    );
-                  })}
-                </div>
+
+                {(decision.last_5_signals?.length ?? 0) > 0 && (
+                  <div
+                    data-testid="last-5-signals-strip"
+                    className="flex flex-wrap items-center gap-1 pt-0.5"
+                  >
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Last 5:
+                    </span>
+                    {decision.last_5_signals?.slice(-5).map((entry, idx) => {
+                      const short = ARM_SHORT[entry.arm as ArmId] ?? entry.arm.slice(0, 1);
+                      return (
+                        <span
+                          key={`${entry.arm}-${entry.timestamp}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700"
+                        >
+                          <strong className="text-blue-700">{short}</strong>
+                          <span>• {entry.vehicle_count}v •</span>
+                          <span className="text-slate-500">{formatShortTime(entry.timestamp)}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
 

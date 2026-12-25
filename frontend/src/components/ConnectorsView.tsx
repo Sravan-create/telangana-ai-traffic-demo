@@ -9,8 +9,10 @@ import {
   Link2,
   Link2Off,
   Lock,
+  Play,
   ShieldCheck,
   Sparkles,
+  Zap,
 } from 'lucide-react';
 import {
   ARMS,
@@ -20,20 +22,38 @@ import {
   ConnectorUpdateRequest,
   RbacRole,
   RolePermissions,
+  ScenarioId,
   TelemetryPayload,
   apiFetch,
+  formatShortTime,
 } from '../types';
 
 interface ConnectorsViewProps {
   telemetry: TelemetryPayload;
   activeRole: RbacRole;
   permissions: RolePermissions;
+  pendingScenario?: ScenarioId | null;
+  onTriggerScenario?: (scenarioId: ScenarioId) => void;
 }
+
+const CORRIDOR_SCENARIOS: Array<{
+  id: ScenarioId;
+  label: string;
+  tag: string;
+  tone: 'blue' | 'amber' | 'rose' | 'emerald';
+}> = [
+  { id: 'IT_CORRIDOR_PEAK', label: 'Peak Corridor Surge', tag: 'PEAK', tone: 'blue' },
+  { id: 'INTERSECTION_BLOCKED', label: 'Block J1 (Spillback Hold)', tag: 'HOLD J2', tone: 'amber' },
+  { id: 'EMERGENCY_AMBULANCE', label: 'Corridor Ambulance', tag: '108', tone: 'rose' },
+  { id: 'NORMAL_BALANCED', label: 'Normal Corridor Flow', tag: 'DAILY', tone: 'emerald' },
+];
 
 export const ConnectorsView: React.FC<ConnectorsViewProps> = ({
   telemetry,
   activeRole,
   permissions,
+  pendingScenario = null,
+  onTriggerScenario,
 }) => {
   const { connector, junctions } = telemetry;
   const j1 = junctions.J1;
@@ -334,6 +354,121 @@ export const ConnectorsView: React.FC<ConnectorsViewProps> = ({
                 <div className="text-[11px] text-slate-500">LINK ARM</div>
                 <div className="font-bold text-slate-900">{j2Arm}</div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 8-Signal LLM Corridor Decision Summary + Corridor Simulation Triggers */}
+        <div className="mt-4 grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 xl:grid-cols-12">
+          <div className="xl:col-span-7 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+            {(() => {
+              const cd = connector.corridor_decision;
+              const j1Green = cd?.j1_green || j1.signal_state.active_arm;
+              const j2Green = cd?.j2_green || j2.signal_state.active_arm;
+              const redArms = cd?.red_arms ?? [];
+              const countsMap = cd?.all_8_counts ?? {};
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-blue-600" />
+                      <span className="text-xs font-bold text-slate-900">
+                        8-Signal LLM Corridor Decision
+                      </span>
+                      <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-700">
+                        J1 GREEN: {j1Green}
+                      </span>
+                      <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-700">
+                        J2 GREEN: {j2Green}
+                      </span>
+                      <span className="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-700">
+                        {redArms.length || 6} ARMS RED
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      {cd?.timestamp ? `${formatShortTime(cd.timestamp)} • ` : ''}
+                      {(cd?.latency_ms ?? 0).toFixed(1)} ms
+                    </span>
+                  </div>
+
+                  {cd?.reason && (
+                    <p className="mt-1.5 text-xs text-slate-600">{cd.reason}</p>
+                  )}
+
+                  <div className="mt-2.5 grid grid-cols-4 gap-1.5 sm:grid-cols-8 font-mono text-[11px]">
+                    {(['J1', 'J2'] as const).flatMap((jId) =>
+                      ARMS.map((arm) => {
+                        const key = `${jId}.${arm}`;
+                        const rawEntry = countsMap[key];
+                        const node = jId === 'J1' ? j1 : j2;
+                        const cnt =
+                          typeof rawEntry === 'number'
+                            ? rawEntry
+                            : (rawEntry?.vehicle_count ?? node.signal_state.arms[arm]?.queued_vehicles ?? 0);
+                        const isGreen =
+                          (jId === 'J1' ? j1Green : j2Green).toUpperCase() === arm &&
+                          !(jId === 'J1' && node.signal_state.intersection_blocked);
+                        return (
+                          <div
+                            key={key}
+                            className={`rounded-lg border px-2 py-1 text-center ${
+                              isGreen
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                : 'border-slate-200 bg-white text-slate-700'
+                            }`}
+                          >
+                            <div className="text-[10px] font-bold">{key}</div>
+                            <div className="font-extrabold">{cnt} veh</div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+
+          <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="mb-2 flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <Zap className="h-4 w-4 text-amber-500" />
+                <span className="text-xs font-bold text-slate-900">
+                  Corridor Simulation Triggers
+                </span>
+              </div>
+              <span className="font-mono text-[11px] text-slate-500">
+                Active: {telemetry.scenario.active_scenario}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {CORRIDOR_SCENARIOS.map((sc) => {
+                const isActive = telemetry.scenario.active_scenario === sc.id;
+                const isLoading = pendingScenario === sc.id;
+                const disabled =
+                  !onTriggerScenario || !permissions.can_trigger_scenario || pendingScenario !== null;
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => onTriggerScenario?.(sc.id)}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs font-semibold transition ${
+                      isActive
+                        ? 'border-blue-300 bg-blue-50 text-blue-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                    } disabled:cursor-not-allowed disabled:opacity-55`}
+                  >
+                    <span className="truncate">{isLoading ? 'Applying...' : sc.label}</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-slate-600">
+                        {sc.tag}
+                      </span>
+                      <Play className="h-3 w-3 text-slate-400" />
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

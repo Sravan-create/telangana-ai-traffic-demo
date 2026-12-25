@@ -71,3 +71,45 @@ body {
 .animate-siren {
   animation: siren-flash 0.55s ease-in-out infinite;
 }
+
+@keyframes corridor-flow-right {
+  0% {
+    transform: translateX(-18px);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(88px);
+    opacity: 0;
+  }
+}
+
+@keyframes corridor-flow-left {
+  0% {
+    transform: translateX(88px);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(-18px);
+    opacity: 0;
+  }
+}
+
+.animate-corridor-right {
+  animation: corridor-flow-right 1.6s linear infinite;
+}
+
+.animate-corridor-left {
+  animation: corridor-flow-left 1.6s linear infinite;
+}

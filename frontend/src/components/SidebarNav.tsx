@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Eye,
   GitBranch,
   GitCompareArrows,
   LayoutGrid,
@@ -63,6 +64,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       id: 'decisions',
       label: 'AI Decision Runs',
       icon: GitBranch,
+    },
+    {
+      id: 'yolo_demo',
+      label: 'YOLO Vision Demo',
+      icon: Eye,
+      pill: 'M4 ANE',
+      pillTone: 'bg-blue-50 text-blue-700',
     },
   ];
 
