@@ -22,7 +22,7 @@ import {
   TelemetryPayload,
   formatShortTime,
 } from '../types';
-import { IntersectionCanvas } from './IntersectionCanvas';
+import { IntersectionCanvas, UnifiedCorridorCanvas } from './IntersectionCanvas';
 import { TelemetryPanel } from './TelemetryPanel';
 
 interface OverviewViewProps {
@@ -287,136 +287,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             })()}
           </div>
 
-          {/* Dual Crossroads Side-by-Side with Visual Connecting Road Bridge */}
-          <div className="grid flex-1 min-h-0 grid-cols-1 gap-2.5 xl:grid-cols-[minmax(0,1fr)_136px_minmax(0,1fr)] xl:grid-rows-[minmax(0,1fr)]">
-            <div className="flex h-full min-h-0 flex-col gap-2 min-w-0 overflow-hidden">
-              <div className="flex-1 min-h-0 overflow-hidden">
-                <IntersectionCanvas
-                  junctionId="J1"
-                  junctionTitle={j1.name}
-                  signalState={j1.signal_state}
-                  vehicles={j1.vehicles_sim}
-                  cameraFeeds={j1.camera_feeds}
-                  cameraDropSimulated={scenario.camera_drop_simulated}
-                  videoSource={scenario.video_source}
-                  showCameras={false}
-                  compact={true}
-                  linkedArm={connector.junction_1.arm}
-                  isPriorityFirst={connector.effective_first === 'J1'}
-                />
-              </div>
-              <div className="enterprise-card flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2 font-mono text-xs">
-                <span className="text-slate-500">
-                  J1 PCU: <strong className="text-slate-900">{j1.total_pcu.toFixed(1)}</strong> • Veh:{' '}
-                  <strong className="text-slate-900">{j1.total_vehicles}</strong>
-                </span>
-                <span className="truncate font-semibold text-emerald-700">
-                  {j1.decision.trigger || j1.decision.mode}: {j1.decision.last_decision.green_arm} (
-                  {j1.decision.last_decision.duration_sec}s)
-                </span>
-              </div>
-            </div>
-
-            {/* Horizontal Road-Link Connector Bridge Between J1 & J2 */}
-            {(() => {
-              const isSpillback =
-                connector.sync_status === 'SPILLBACK_HOLD' ||
-                Boolean(j1.signal_state.intersection_blocked);
-              const flowLeft = connector.effective_first === 'J2';
-              const cd = connector.corridor_decision;
-              return (
-                <div
-                  data-testid="corridor-visual-bridge"
-                  className={`enterprise-card flex flex-row xl:flex-col items-center justify-between xl:justify-center gap-2 p-2.5 text-center ${
-                    isSpillback
-                      ? 'border-amber-300 bg-amber-50/75'
-                      : 'border-blue-200 bg-blue-50/45'
-                  }`}
-                >
-                  <span
-                    className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold ${
-                      isSpillback
-                        ? 'border-amber-300 bg-amber-100 text-amber-900 animate-pulse'
-                        : 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                    }`}
-                  >
-                    {isSpillback ? 'SPILLBACK HOLD' : 'GREEN WAVE'}
-                  </span>
-
-                  {/* Mini Asphalt Connecting Road Segment */}
-                  <div className="relative h-11 w-32 xl:w-full overflow-hidden rounded-lg border border-slate-400/50 bg-[#334155] shadow-inner">
-                    <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 border-t border-dashed border-amber-300/80" />
-                    <div className="absolute inset-x-0 top-2.5 border-t border-dashed border-slate-200/40" />
-                    <div className="absolute inset-x-0 bottom-2.5 border-t border-dashed border-slate-200/40" />
-
-                    {isSpillback ? (
-                      <div className="absolute inset-0 flex items-center justify-center bg-rose-950/35">
-                        <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[9px] font-extrabold text-white">
-                          J1 JAM HOLD
-                        </span>
-                      </div>
-                    ) : (
-                      <>
-                        <span
-                          className={`absolute top-2 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399] ${
-                            flowLeft ? 'animate-corridor-left' : 'animate-corridor-right'
-                          }`}
-                        />
-                        <span
-                          style={{ animationDelay: '0.55s' }}
-                          className={`absolute bottom-2 h-2 w-2 rounded-full bg-emerald-300 shadow-[0_0_6px_#6ee7b7] ${
-                            flowLeft ? 'animate-corridor-left' : 'animate-corridor-right'
-                          }`}
-                        />
-                        <span
-                          style={{ animationDelay: '1.1s' }}
-                          className={`absolute top-2 h-2 w-2 rounded-full bg-cyan-300 shadow-[0_0_6px_#67e8f9] ${
-                            flowLeft ? 'animate-corridor-left' : 'animate-corridor-right'
-                          }`}
-                        />
-                      </>
-                    )}
-                  </div>
-
-                  <div className="font-mono text-[10.5px] font-bold text-slate-800 leading-tight">
-                    <div>
-                      J1.{connector.junction_1.arm} {flowLeft ? '←' : '→'} J2.{connector.junction_2.arm}
-                    </div>
-                    <div className="mt-0.5 text-[10px] font-semibold text-slate-500">
-                      8-Sig: {cd?.j1_green || j1.signal_state.active_arm}/{cd?.j2_green || j2.signal_state.active_arm}
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
-            <div className="flex h-full min-h-0 flex-col gap-2 min-w-0 overflow-hidden">
-              <div className="flex-1 min-h-0 overflow-hidden">
-                <IntersectionCanvas
-                  junctionId="J2"
-                  junctionTitle={j2.name}
-                  signalState={j2.signal_state}
-                  vehicles={j2.vehicles_sim}
-                  cameraFeeds={j2.camera_feeds}
-                  cameraDropSimulated={false}
-                  videoSource={scenario.video_source}
-                  showCameras={false}
-                  compact={true}
-                  linkedArm={connector.junction_2.arm}
-                  isPriorityFirst={connector.effective_first === 'J2'}
-                />
-              </div>
-              <div className="enterprise-card flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2 font-mono text-xs">
-                <span className="text-slate-500">
-                  J2 PCU: <strong className="text-slate-900">{j2.total_pcu.toFixed(1)}</strong> • Veh:{' '}
-                  <strong className="text-slate-900">{j2.total_vehicles}</strong>
-                </span>
-                <span className="truncate font-semibold text-emerald-700">
-                  {j2.decision.trigger || j2.decision.mode}: {j2.decision.last_decision.green_arm} (
-                  {j2.decision.last_decision.duration_sec}s)
-                </span>
-              </div>
-            </div>
+          {/* Unified Continuous Straight-Road Corridor Card (J1 + Connecting Road + J2) */}
+          <div className="flex-1 min-h-0 overflow-hidden">
+            <UnifiedCorridorCanvas j1={j1} j2={j2} connector={connector} />
           </div>
 
           {/* Bottom Scenario Triggers Strip */}

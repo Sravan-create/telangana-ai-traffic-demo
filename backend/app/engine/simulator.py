@@ -102,7 +102,13 @@ class TrafficSimulator:
         self._prev_signal_colors: dict[str, str] = {arm: "RED" for arm in ARMS}
         self._vip_corridor_active: bool = False
         self._jam_active: bool = False
+        self._jam_clearing: bool = False
         self._jam_elapsed: float = 0.0
+        self._jam_hold_duration: float = 5.0
+        self._jam_hold_remaining_sec: float = 0.0
+        self._jam_arm: str | None = None
+        self._last_jam_arm: str | None = None
+        self._jam_release_delays: dict[str, float] = {}
         self._jam_cleared: bool = False
         self._last_random_amb_arm: str | None = None
         self._dual_ambulance_arms: list[str] = []
@@ -182,6 +188,9 @@ class TrafficSimulator:
             "camera_drop_simulated": self._camera_drop_simulated,
             "vip_active": self._vip_corridor_active,
             "jam_active": self._jam_active,
+            "jam_clearing": self._jam_clearing,
+            "jam_hold_remaining_sec": round(self._jam_hold_remaining_sec, 1),
+            "jam_blocked_arm": self._jam_arm,
             "video_source": self._video_source,
         }
 
@@ -203,7 +212,11 @@ class TrafficSimulator:
         self._tie_frame_cache = None
         self._vip_corridor_active = False
         self._jam_active = False
+        self._jam_clearing = False
         self._jam_elapsed = 0.0
+        self._jam_hold_remaining_sec = 0.0
+        self._jam_arm = None
+        self._jam_release_delays = {}
         self._jam_cleared = False
         self._dual_ambulance_arms = []
         for a in ARMS:
@@ -231,7 +244,7 @@ class TrafficSimulator:
             self._camera_drop_simulated = False
             self._camera_drop_started_at = None
             self._seed_scenario_vehicles("NORMAL_BALANCED")
-            self._spawn_intersection_jam()
+            self._spawn_intersection_jam(jam_arm=primary_arm)
         elif scenario_id == "EMPTY_ACTIVE_ROAD":
             self._vlm_stall_simulated = False
             self._camera_drop_simulated = False
@@ -390,9 +403,11 @@ class TrafficSimulator:
                     vtype = "bus"
                 else:
                     vtype = self._pick_vehicle_type(scenario_id)
+                    if scenario_id == "IT_CORRIDOR_PEAK" and vtype == "bus":
+                        vtype = "auto_rickshaw" if idx % 3 == 0 else "two_wheeler"
 
                 pos = lane_cursor[lane]
-                if pos < 0.03:
+                if pos < 0.015:
                     continue
                 spawned = self._spawn_vehicle(arm=arm, vtype=vtype, lane=lane, progress=pos)
                 if spawned is not None:
@@ -400,19 +415,34 @@ class TrafficSimulator:
                 else:
                     lane_cursor[lane] -= 0.065
 
-    def _spawn_intersection_jam(self) -> None:
-        """Inject stalled gridlock vehicles inside middle intersection box [0.46..0.62]."""
+    def _spawn_intersection_jam(self, jam_arm: str | None = None) -> None:
+        """Randomly pick an arm/direction and inject stalled middle-box gridlock for 5s hold + slow gradual clear."""
         self._jam_active = True
+        self._jam_clearing = False
         self._jam_cleared = False
         self._jam_elapsed = 0.0
+        self._jam_hold_duration = 5.0
+        self._jam_hold_remaining_sec = 5.0
+        self._jam_release_delays = {}
+
+        if jam_arm and jam_arm.upper() in ARMS:
+            chosen_arm = jam_arm.upper()
+        else:
+            pool = [a for a in ARMS if a != self._last_jam_arm] or list(ARMS)
+            chosen_arm = random.choice(pool)
+        self._last_jam_arm = chosen_arm
+        self._jam_arm = chosen_arm
+
+        cross_arm = "EAST" if chosen_arm in ("NORTH", "SOUTH") else "NORTH"
         jam_specs = (
-            ("NORTH", "car", 0, 0.50),
-            ("EAST", "bus", 1, 0.54),
-            ("SOUTH", "auto_rickshaw", 0, 0.48),
+            (chosen_arm, "car", 0, 0.57, 0.0),
+            (cross_arm, "bus", 1, 0.52, 0.5),
+            (chosen_arm, "auto_rickshaw", 1, 0.48, 0.9),
         )
-        for arm, vtype, lane, prog in jam_specs:
+        for arm, vtype, lane, prog, rel_delay in jam_specs:
             vid = f"{arm[0]}-JM-{self._next_vehicle_seq:04d}"
             self._next_vehicle_seq += 1
+            self._jam_release_delays[vid] = rel_delay
             self._vehicles[arm].append(
                 SimVehicle(
                     id=vid,
@@ -420,11 +450,32 @@ class TrafficSimulator:
                     vtype=vtype,
                     lane=lane,
                     progress=prog,
-                    speed=0.012,
+                    speed=0.0,
                     is_emergency=False,
                     color_idx=self._rng.randint(0, len(CAR_PALETTE_BGR) - 1),
                 )
             )
+
+    def inject_bridge_arrival(
+        self,
+        arm: str,
+        vtype: str,
+        lane: int = 0,
+        is_emergency: bool = False,
+    ) -> None:
+        """Spawn a vehicle arriving off the connecting corridor bridge onto entry arm."""
+        arm_u = arm.upper().strip()
+        if arm_u not in ARMS or arm_u == self._forced_empty_arm:
+            return
+        if is_emergency:
+            if not any(v.is_emergency for v in self._vehicles[arm_u]):
+                self.spawn_corridor_ambulance(arm=arm_u, progress=0.06, lane=lane)
+            return
+        queued_cnt = sum(1 for v in self._vehicles[arm_u] if v.progress <= STOP_LINE_PROGRESS + 0.03)
+        if queued_cnt >= 14:
+            return
+        chosen_vt = vtype if vtype in VEHICLE_TYPES and vtype != "ambulance" else "car"
+        self._spawn_vehicle(arm=arm_u, vtype=chosen_vt, lane=lane, progress=0.02, is_emergency=False)
 
     def spawn_corridor_ambulance(
         self,
@@ -549,9 +600,15 @@ class TrafficSimulator:
         self._last_dt = dt
         if self._jam_active:
             self._jam_elapsed += dt
+            self._jam_hold_remaining_sec = round(max(0.0, self._jam_hold_duration - self._jam_elapsed), 2)
+            self._jam_clearing = self._jam_hold_remaining_sec <= 0.0
+        else:
+            self._jam_hold_remaining_sec = 0.0
+            self._jam_clearing = False
         jam_elapsed = self._jam_elapsed if self._jam_active else 0.0
 
         self._maybe_spawn_arrivals(dt, signal_colors)
+        exited_by_arm: dict[str, list[dict[str, Any]]] = {arm: [] for arm in ARMS}
 
         for arm in ARMS:
             color = signal_colors.get(arm, "RED")
@@ -569,17 +626,18 @@ class TrafficSimulator:
                     max_by_front = (front_progress - gap) if front_progress is not None else 1.2
 
                     if is_jam_box:
-                        if self._jam_active and jam_elapsed < 3.0:
-                            # Hold stalled gridlock visibly inside middle box [0.46..0.62] for ~3s before flush
-                            desired_spd = 0.012
-                            new_prog = min(veh.progress + desired_spd * dt, 0.61)
-                            actual_spd = max(0.0, (new_prog - veh.progress) / dt)
+                        if self._jam_active and jam_elapsed < self._jam_hold_duration:
+                            # Hold stalled gridlock completely stationary inside middle box [0.47..0.60] for 5.0s
+                            veh.speed = 0.0
                         else:
-                            desired_spd = max(0.28, base_spd * 2.1)
-                            new_prog = veh.progress + desired_spd * dt
-                            actual_spd = desired_spd
-                        veh.progress = new_prog
-                        veh.speed = actual_spd
+                            clear_elapsed = max(0.0, jam_elapsed - self._jam_hold_duration)
+                            rel_delay = self._jam_release_delays.get(veh.id, 0.0)
+                            if clear_elapsed >= rel_delay:
+                                desired_spd = 0.048
+                                veh.progress = veh.progress + desired_spd * dt
+                                veh.speed = desired_spd
+                            else:
+                                veh.speed = 0.0
                     elif veh.is_emergency:
                         # Priority 108 Ambulance has siren right-of-way (never trapped behind synced traffic)
                         if veh.progress > STOP_LINE_PROGRESS + 0.005 or color == "GREEN":
@@ -637,6 +695,14 @@ class TrafficSimulator:
                         front_progress = veh.progress
                     else:
                         self.total_cleared_ai += 1
+                        exited_by_arm[arm].append(
+                            {
+                                "id": veh.id,
+                                "type": veh.vtype,
+                                "lane": veh.lane,
+                                "is_emergency": veh.is_emergency,
+                            }
+                        )
 
             self._vehicles[arm] = next_list
 
@@ -648,6 +714,8 @@ class TrafficSimulator:
         )
         if self._jam_active and not box_jam_present:
             self._jam_active = False
+            self._jam_clearing = False
+            self._jam_hold_remaining_sec = 0.0
             self._jam_cleared = True
 
         organic_jam = any(
@@ -692,7 +760,11 @@ class TrafficSimulator:
             "arm_queue_stats": self.get_arm_queue_stats(),
             "ambulance_progress": ambulance_progress,
             "active_ambulances": active_ambulances,
+            "exited_by_arm": exited_by_arm,
             "junction_blocked": junction_blocked,
+            "jam_hold_remaining_sec": round(self._jam_hold_remaining_sec, 1),
+            "jam_clearing": self._jam_clearing,
+            "jam_blocked_arm": self._jam_arm,
         }
 
     def _pick_detected_vehicle_type(self, counts_by_type: dict[str, int]) -> str:

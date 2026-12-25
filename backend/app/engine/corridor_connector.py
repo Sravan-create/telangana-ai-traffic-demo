@@ -35,6 +35,8 @@ class CorridorConnector:
 
         self._last_lead_green_started_at: float | None = None
         self._wave_dispatched_stamp: float | None = None
+        self.bridge_vehicles: list[dict[str, Any]] = []
+        self._bridge_seq: int = 1
         self.corridor_decision: dict[str, Any] = {
             "j1_green": "NORTH",
             "j2_green": "EAST",
@@ -100,6 +102,7 @@ class CorridorConnector:
             self.sync_status = "IDLE"
             self._last_lead_green_started_at = None
             self._wave_dispatched_stamp = None
+            self.bridge_vehicles.clear()
             self.arbitration_reason = (
                 "Corridor connector standby: Junction 1 and Junction 2 operating autonomously."
             )
@@ -234,14 +237,26 @@ class CorridorConnector:
         follow_skips = int(follow_fsm.skips.get(follow_arm, 0))
 
         j1_jammed = bool(getattr(j1_fsm, "intersection_blocked", False))
-        if j1_jammed:
+        j2_jammed = bool(getattr(j2_fsm, "intersection_blocked", False))
+        if j1_jammed or j2_jammed:
             self._last_lead_green_started_at = None
             self._wave_dispatched_stamp = None
             self.sync_status = "SPILLBACK_HOLD"
-            self.arbitration_reason = (
-                f"SPILLBACK HOLD: J1 intersection jammed (ALL_RED) — holding J2.{self.j2_arm} RED "
-                "while serving J2 cross-traffic."
-            )
+            if j1_jammed and j2_jammed:
+                self.arbitration_reason = (
+                    "SPILLBACK HOLD: J1 and J2 intersections jammed (ALL_RED) — holding corridor progression "
+                    "while center boxes clear."
+                )
+            elif j1_jammed:
+                self.arbitration_reason = (
+                    f"SPILLBACK HOLD: J1 intersection jammed (ALL_RED) — holding J2.{self.j2_arm} RED "
+                    "while serving J2 cross-traffic."
+                )
+            else:
+                self.arbitration_reason = (
+                    f"SPILLBACK HOLD: J2 intersection jammed (ALL_RED) — holding J1.{self.j1_arm} RED "
+                    "while serving J1 cross-traffic."
+                )
             return self.to_dict()
 
         spillback_detected = self.spillback_guard and (
@@ -470,6 +485,24 @@ class CorridorConnector:
             "j2_intersection_blocked": j2_blocked,
         }
 
+        speed_by_type = {
+            "two_wheeler": 0.34,
+            "auto_rickshaw": 0.27,
+            "car": 0.30,
+            "bus": 0.22,
+            "ambulance": 0.38,
+        }
+
+        def _pick_arm(arms_map: dict[str, dict[str, Any]], exclude: str | None = None) -> str:
+            cands = [a for a in ARMS if a != exclude]
+            emerg = [a for a in cands if arms_map[a]["emergency"]]
+            if emerg:
+                return emerg[0]
+            return max(
+                cands,
+                key=lambda a: (arms_map[a]["pcu"], arms_map[a]["vehicle_count"], arms_map[a]["red_wait_sec"]),
+            )
+
         if vlm_brain is not None and hasattr(vlm_brain, "decide_corridor_8_signals"):
             res = await vlm_brain.decide_corridor_8_signals(
                 j1_arms=j1_arms,
@@ -481,35 +514,67 @@ class CorridorConnector:
                 simulate_stall=simulate_stall,
             )
             merged_8 = res.get("all_8_counts") or all_8_counts
+            j1_green = str(res.get("j1_green", "NORTH"))
+            j2_green = str(res.get("j2_green", "EAST"))
+            red_arms = list(res.get("red_arms", []))
+            reason = str(res.get("reason", "8-signal LLM arbitration completed."))
+
+            if j1_blocked and j2_blocked:
+                j1_green = "ALL_RED"
+                j2_green = "ALL_RED"
+                red_arms = [f"{j}.{a}" for j in ("J1", "J2") for a in ARMS]
+                reason = f"SPILLBACK HOLD at {ts}: Both J1 & J2 jammed (ALL_RED) -> all 8 corridor arms RED."
+            elif j2_blocked and j2_green != "ALL_RED":
+                j2_green = "ALL_RED"
+                if j1_green not in ARMS or j1_green == self.j1_arm:
+                    j1_green = _pick_arm(j1_arms, exclude=self.j1_arm)
+                red_arms = [f"J1.{a}" for a in ARMS if a != j1_green] + [f"J2.{a}" for a in ARMS]
+                reason = (
+                    f"SPILLBACK HOLD at {ts}: J2 jammed (ALL_RED) -> holding J1.{self.j1_arm} RED; "
+                    f"serving J1 cross-traffic on J1.{j1_green}."
+                )
+            elif j1_blocked and j1_green != "ALL_RED":
+                j1_green = "ALL_RED"
+                if j2_green not in ARMS or j2_green == self.j2_arm:
+                    j2_green = _pick_arm(j2_arms, exclude=self.j2_arm)
+                red_arms = [f"J1.{a}" for a in ARMS] + [f"J2.{a}" for a in ARMS if a != j2_green]
+                reason = (
+                    f"SPILLBACK HOLD at {ts}: J1 jammed (ALL_RED) -> holding J2.{self.j2_arm} RED; "
+                    f"serving J2 cross-traffic on J2.{j2_green}."
+                )
+
             self.corridor_decision = {
-                "j1_green": str(res.get("j1_green", "NORTH")),
-                "j2_green": str(res.get("j2_green", "EAST")),
-                "red_arms": list(res.get("red_arms", [])),
+                "j1_green": j1_green,
+                "j2_green": j2_green,
+                "red_arms": red_arms,
                 "timestamp": str(res.get("timestamp") or ts),
                 "all_8_counts": merged_8,
-                "reason": str(res.get("reason", "8-signal LLM arbitration completed.")),
+                "reason": reason,
                 "latency_ms": round(float(res.get("latency_ms", 0.5)), 2),
             }
             return self.corridor_decision
 
         # Deterministic 8-signal arbitration fallback (mirrors MLXVLMBrain rules)
-        def _pick_arm(arms_map: dict[str, dict[str, Any]], exclude: str | None = None) -> str:
-            cands = [a for a in ARMS if a != exclude]
-            emerg = [a for a in cands if arms_map[a]["emergency"]]
-            if emerg:
-                return emerg[0]
-            return max(
-                cands,
-                key=lambda a: (arms_map[a]["pcu"], arms_map[a]["vehicle_count"], arms_map[a]["red_wait_sec"]),
-            )
-
-        if j1_blocked:
+        if j1_blocked and j2_blocked:
+            j1_green = "ALL_RED"
+            j2_green = "ALL_RED"
+            red_arms = [f"{j}.{a}" for j in ("J1", "J2") for a in ARMS]
+            reason = f"SPILLBACK HOLD at {ts}: Both J1 & J2 jammed (ALL_RED) -> all 8 corridor arms RED."
+        elif j1_blocked:
             j1_green = "ALL_RED"
             j2_green = _pick_arm(j2_arms, exclude=self.j2_arm)
             red_arms = [f"J1.{a}" for a in ARMS] + [f"J2.{a}" for a in ARMS if a != j2_green]
             reason = (
                 f"SPILLBACK HOLD at {ts}: J1 jammed (ALL_RED) -> holding J2.{self.j2_arm} RED; "
                 f"serving J2 cross-traffic on J2.{j2_green}."
+            )
+        elif j2_blocked:
+            j2_green = "ALL_RED"
+            j1_green = _pick_arm(j1_arms, exclude=self.j1_arm)
+            red_arms = [f"J1.{a}" for a in ARMS if a != j1_green] + [f"J2.{a}" for a in ARMS]
+            reason = (
+                f"SPILLBACK HOLD at {ts}: J2 jammed (ALL_RED) -> holding J1.{self.j1_arm} RED; "
+                f"serving J1 cross-traffic on J1.{j1_green}."
             )
         else:
             j1_green = _pick_arm(j1_arms)
@@ -534,6 +599,117 @@ class CorridorConnector:
         }
         return self.corridor_decision
 
+    def step_bridge_vehicles(
+        self,
+        dt: float,
+        j1_exited: dict[str, list[dict[str, Any]]] | None = None,
+        j2_exited: dict[str, list[dict[str, Any]]] | None = None,
+        j1_jammed: bool = False,
+        j2_jammed: bool = False,
+        sim_j1: Any = None,
+        sim_j2: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Advance physical bridge vehicles along the straight road between J1.EAST and J2.WEST."""
+        if not self.connected:
+            self.bridge_vehicles.clear()
+            return []
+
+        dt = max(0.02, min(float(dt), 0.25))
+        speed_by_type = {
+            "two_wheeler": 0.34,
+            "auto_rickshaw": 0.27,
+            "car": 0.30,
+            "bus": 0.22,
+            "ambulance": 0.38,
+        }
+
+        remaining: list[dict[str, Any]] = []
+        for direction, downstream_jammed, target_sim, entry_arm in (
+            ("J1_TO_J2", bool(j2_jammed), sim_j2, self.j2_arm),
+            ("J2_TO_J1", bool(j1_jammed), sim_j1, self.j1_arm),
+        ):
+            for lane in (0, 1):
+                lane_items = sorted(
+                    (b for b in self.bridge_vehicles if b["dir"] == direction and int(b["lane"]) == lane),
+                    key=lambda b: float(b["progress"]),
+                    reverse=True,
+                )
+                front_prog: float | None = None
+                for bv in lane_items:
+                    prog = float(bv["progress"])
+                    vt = str(bv.get("type", "car"))
+                    base_spd = speed_by_type.get(vt, 0.28)
+                    cap = 0.88 if downstream_jammed else 1.05
+                    if front_prog is not None:
+                        cap = min(cap, front_prog - 0.14)
+
+                    if prog < cap - 0.002:
+                        new_prog = min(prog + base_spd * dt, cap)
+                        actual_spd = max(0.0, (new_prog - prog) / dt)
+                    else:
+                        new_prog = min(prog, cap)
+                        actual_spd = 0.0
+
+                    if new_prog >= 1.0 and not downstream_jammed:
+                        if target_sim is not None and hasattr(target_sim, "inject_bridge_arrival"):
+                            target_sim.inject_bridge_arrival(
+                                arm=entry_arm,
+                                vtype=vt,
+                                lane=lane,
+                                is_emergency=bool(bv.get("is_emergency", False)),
+                            )
+                        continue
+
+                    bv["progress"] = round(new_prog, 4)
+                    bv["speed"] = round(actual_spd, 4)
+                    remaining.append(bv)
+                    front_prog = new_prog
+
+        # Feed new bridge vehicles from traffic exiting J1 eastward (OPPOSITE_ARM[j1_arm]) & J2 westward (OPPOSITE_ARM[j2_arm])
+        j1_feed_arm = OPPOSITE_ARM.get(self.j1_arm, "WEST")
+        j2_feed_arm = OPPOSITE_ARM.get(self.j2_arm, "EAST")
+        for direction, exited_list in (
+            ("J1_TO_J2", (j1_exited or {}).get(j1_feed_arm, [])),
+            ("J2_TO_J1", (j2_exited or {}).get(j2_feed_arm, [])),
+        ):
+            dir_vehs = [b for b in remaining if b["dir"] == direction]
+            if len(dir_vehs) >= 6:
+                continue
+            for item in exited_list:
+                if len(dir_vehs) >= 6:
+                    break
+                pref_lane = int(item.get("lane", 0)) % 2
+                chosen_lane: int | None = None
+                for cand_lane in (pref_lane, 1 - pref_lane):
+                    near_start = any(
+                        int(b["lane"]) == cand_lane and float(b["progress"]) < 0.14
+                        for b in dir_vehs
+                    )
+                    if not near_start:
+                        chosen_lane = cand_lane
+                        break
+                if chosen_lane is None:
+                    continue
+
+                vt = str(item.get("type", "car"))
+                is_emerg = bool(item.get("is_emergency", False) or vt == "ambulance")
+                self._bridge_seq += 1
+                new_bv = {
+                    "id": f"BR-{direction[0]}{direction[-1]}-{self._bridge_seq:04d}",
+                    "type": vt,
+                    "dir": direction,
+                    "progress": 0.0,
+                    "lane": chosen_lane,
+                    "speed": speed_by_type.get(vt, 0.28),
+                    "is_emergency": is_emerg,
+                }
+                remaining.append(new_bv)
+                dir_vehs.append(new_bv)
+
+        remaining.sort(key=lambda b: (b["dir"], int(b["lane"]), -float(b["progress"])))
+        self.bridge_vehicles = remaining
+        return list(self.bridge_vehicles)
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize corridor connector state for REST and WebSocket payloads."""
         return {
@@ -557,4 +733,5 @@ class CorridorConnector:
             "sync_status": self.sync_status,
             "arbitration_reason": self.arbitration_reason,
             "corridor_decision": dict(self.corridor_decision),
+            "bridge_vehicles": list(self.bridge_vehicles),
         }

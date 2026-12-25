@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import inspect
 import json
 import logging
+import random
 import time
 from typing import Any
 
@@ -80,6 +81,7 @@ def _check_mlx_metal() -> bool:
 class ScenarioRequest(BaseModel):
     role: str | None = None
     arm: str | None = None
+    junction: str | None = None
 
 
 class ProfileSelectRequest(BaseModel):
@@ -167,6 +169,7 @@ class EngineRuntime:
         self._prev_vip_alert: bool = False
         self._prev_jam_alert: bool = False
         self._prev_spillback_alert: bool = False
+        self._last_blocked_junction: str | None = None
         self._last_corridor_arb_at: float = 0.0
         self._handed_off_ambulance_ids: set[str] = set()
         self._ignored_non_corridor_amb_ids: set[str] = set()
@@ -323,6 +326,11 @@ class EngineRuntime:
 
             vehicles_sim = self.simulator.sync_with_detections(arm_stats, arm_colors)
 
+            j1_spillback_arm = (
+                self.connector.j1_arm
+                if (self.connector.connected and (self.signal_fsm_j2.intersection_blocked or self.simulator_j2.jam_active))
+                else None
+            )
             fsm_out = await self.signal_fsm.step(
                 dt=dt,
                 arm_stats=arm_stats,
@@ -335,9 +343,13 @@ class EngineRuntime:
                 ambulance_progress=sim_out.get("ambulance_progress"),
                 vip_active=self.simulator.vip_corridor_active,
                 junction_blocked=bool(sim_out.get("junction_blocked", False)),
+                spillback_hold_arm=j1_spillback_arm,
+                jam_hold_remaining_sec=float(sim_out.get("jam_hold_remaining_sec", 0.0)),
+                jam_clearing=bool(sim_out.get("jam_clearing", False)),
+                jam_blocked_arm=sim_out.get("jam_blocked_arm"),
             )
 
-            # Emit operational alerts for VIP Convoy Hold and Intersection Jam Clearance transitions
+            # Emit operational alerts for VIP Convoy Hold transitions
             vip_now = bool(self.signal_fsm.vip_active)
             if vip_now and not self._prev_vip_alert:
                 self.failover_manager._add_alert(
@@ -352,21 +364,6 @@ class EngineRuntime:
                     message="VIP CONVOY HOLD CLEARED — AUTONOMOUS SIGNAL CONTROL RESUMED",
                 )
             self._prev_vip_alert = vip_now
-
-            jam_now = bool(self.signal_fsm.intersection_blocked)
-            if jam_now and not self._prev_jam_alert:
-                self.failover_manager._add_alert(
-                    tier=self.failover_manager.active_tier,
-                    severity="critical",
-                    message="INTERSECTION JAM DETECTED — ALL-RED MIDDLE CLEARANCE",
-                )
-            elif not jam_now and self._prev_jam_alert:
-                self.failover_manager._add_alert(
-                    tier=self.failover_manager.active_tier,
-                    severity="healthy",
-                    message="INTERSECTION MIDDLE CLEARED — RESUMING AUTONOMOUS AI CONTROL",
-                )
-            self._prev_jam_alert = jam_now
 
             # --- Corridor Ambulance Handoff Evaluation (J1 -> J2) ---
             handoff_triggered = False
@@ -463,17 +460,6 @@ class EngineRuntime:
                 if (self.connector.connected and self.signal_fsm.intersection_blocked)
                 else None
             )
-            spillback_now = j2_spillback_arm is not None
-            if spillback_now and not self._prev_spillback_alert:
-                self.failover_manager._add_alert(
-                    tier=self.failover_manager.active_tier,
-                    severity="degraded",
-                    message=(
-                        f"CORRIDOR SPILLBACK HOLD: J1 jammed — holding J2.{j2_spillback_arm} RED "
-                        "while serving J2 cross-traffic."
-                    ),
-                )
-            self._prev_spillback_alert = spillback_now
 
             j2_fsm_out = await self.signal_fsm_j2.step(
                 dt=dt,
@@ -488,7 +474,53 @@ class EngineRuntime:
                 vip_active=self.simulator_j2.vip_corridor_active,
                 junction_blocked=bool(j2_sim_out.get("junction_blocked", False)),
                 spillback_hold_arm=j2_spillback_arm,
+                jam_hold_remaining_sec=float(j2_sim_out.get("jam_hold_remaining_sec", 0.0)),
+                jam_clearing=bool(j2_sim_out.get("jam_clearing", False)),
+                jam_blocked_arm=j2_sim_out.get("jam_blocked_arm"),
             )
+
+            j1_jam_now = bool(self.signal_fsm.intersection_blocked)
+            j2_jam_now = bool(self.signal_fsm_j2.intersection_blocked)
+            jam_now = j1_jam_now or j2_jam_now
+            if jam_now and not self._prev_jam_alert:
+                blocked_label = "J1 & J2" if (j1_jam_now and j2_jam_now) else ("J2" if j2_jam_now else "J1")
+                self.failover_manager._add_alert(
+                    tier=self.failover_manager.active_tier,
+                    severity="critical",
+                    message=f"INTERSECTION JAM DETECTED — ALL-RED MIDDLE CLEARANCE ({blocked_label})",
+                )
+            elif not jam_now and self._prev_jam_alert:
+                self.failover_manager._add_alert(
+                    tier=self.failover_manager.active_tier,
+                    severity="healthy",
+                    message="INTERSECTION MIDDLE CLEARED — RESUMING AUTONOMOUS AI CONTROL",
+                )
+            self._prev_jam_alert = jam_now
+
+            spillback_now = bool(
+                self.connector.connected
+                and (
+                    (j1_jam_now and j2_spillback_arm is not None)
+                    or (j2_jam_now and j1_spillback_arm is not None)
+                )
+            )
+            if spillback_now and not self._prev_spillback_alert:
+                if j1_jam_now:
+                    sb_msg = (
+                        f"CORRIDOR SPILLBACK HOLD: J1 jammed — holding J2.{j2_spillback_arm} RED "
+                        "while serving J2 cross-traffic."
+                    )
+                else:
+                    sb_msg = (
+                        f"CORRIDOR SPILLBACK HOLD: J2 jammed — holding J1.{j1_spillback_arm} RED "
+                        "while serving J1 cross-traffic."
+                    )
+                self.failover_manager._add_alert(
+                    tier=self.failover_manager.active_tier,
+                    severity="degraded",
+                    message=sb_msg,
+                )
+            self._prev_spillback_alert = spillback_now
 
             failover_info = self.failover_manager.status_payload()
             kpis = self.signal_fsm.compute_kpis(
@@ -498,6 +530,17 @@ class EngineRuntime:
             j2_kpis = self.signal_fsm_j2.compute_kpis(
                 simulator=self.simulator_j2,
                 active_tier=failover_info["active_tier"],
+            )
+
+            # Advance physical corridor bridge vehicles (J1.EAST <-> J2.WEST) before serializing connector
+            self.connector.step_bridge_vehicles(
+                dt=dt,
+                j1_exited=sim_out.get("exited_by_arm"),
+                j2_exited=j2_sim_out.get("exited_by_arm"),
+                j1_jammed=j1_jam_now,
+                j2_jammed=j2_jam_now,
+                sim_j1=self.simulator,
+                sim_j2=self.simulator_j2,
             )
 
             # --- 2-Crossroad Corridor Connector Coordination + 8-Signal LLM Arbitration ---
@@ -572,6 +615,24 @@ class EngineRuntime:
                 },
             }
 
+            scenario_payload = self.simulator.scenario_state()
+            j2_scenario_state = self.simulator_j2.scenario_state()
+            if (
+                j2_scenario_state.get("active_scenario") == "INTERSECTION_BLOCKED"
+                and scenario_payload.get("active_scenario") != "INTERSECTION_BLOCKED"
+            ):
+                scenario_payload = {
+                    **scenario_payload,
+                    "active_scenario": "INTERSECTION_BLOCKED",
+                    "jam_active": bool(j2_scenario_state.get("jam_active", False)),
+                    "jam_clearing": bool(j2_scenario_state.get("jam_clearing", False)),
+                    "jam_hold_remaining_sec": j2_scenario_state.get("jam_hold_remaining_sec", 0.0),
+                    "jam_blocked_arm": j2_scenario_state.get("jam_blocked_arm"),
+                    "jam_junction": "J2",
+                }
+            elif scenario_payload.get("active_scenario") == "INTERSECTION_BLOCKED":
+                scenario_payload["jam_junction"] = "J1"
+
             payload: dict[str, Any] = {
                 "timestamp": round(time.time(), 3),
                 "fps": round(self.measured_fps, 1),
@@ -592,7 +653,7 @@ class EngineRuntime:
                 "decision": fsm_out["decision"],
                 "per_signal_endpoints": self.signal_fsm.per_signal_endpoints,
                 "camera_feeds": camera_feeds,
-                "scenario": self.simulator.scenario_state(),
+                "scenario": scenario_payload,
                 "profile": {
                     "active_profile": self.active_profile,
                     "config": dict(self.signal_fsm.config),
@@ -885,38 +946,71 @@ async def trigger_scenario(
         runtime._last_corridor_arb_at = 0.0
         if scenario_id == "CONNECTORS_2_CROSSROADS":
             runtime.connector.configure(connected=True)
+            runtime._last_blocked_junction = None
 
         colors = runtime.signal_fsm.current_arm_colors()
         corridor_entry_arm = OPPOSITE_ARM.get(runtime.connector.j1_arm, "WEST")
         req_arm = body.arm.upper().strip() if (body and body.arm) else None
+        req_junction = body.junction.upper().strip() if (body and body.junction) else None
+
+        j1_scenario = scenario_id
+        j2_scenario = (
+            "NORMAL_BALANCED"
+            if scenario_id in (
+                "CONNECTORS_2_CROSSROADS",
+                "EMERGENCY_AMBULANCE",
+                "DUAL_AMBULANCE",
+                "EMPTY_ACTIVE_ROAD",
+                "VIP_CORRIDOR",
+                "INTERSECTION_BLOCKED",
+            )
+            else scenario_id
+        )
+        j1_primary_arm = req_arm
+        j2_primary_arm: str | None = None
+
+        if scenario_id == "INTERSECTION_BLOCKED" and runtime.connector.connected:
+            if req_junction in ("J1", "J2"):
+                blocked_junction = req_junction
+            elif runtime._last_blocked_junction is None:
+                blocked_junction = "J1"
+            else:
+                blocked_junction = random.choice(["J1", "J2"])
+            runtime._last_blocked_junction = blocked_junction
+            if blocked_junction == "J2":
+                j1_scenario = "NORMAL_BALANCED"
+                j2_scenario = "INTERSECTION_BLOCKED"
+                j1_primary_arm = None
+                j2_primary_arm = req_arm
+            else:
+                j1_scenario = "INTERSECTION_BLOCKED"
+                j2_scenario = "NORMAL_BALANCED"
+
         scenario_state = runtime.simulator.set_scenario(
-            scenario_id,
+            j1_scenario,
             signal_colors=colors,
-            primary_arm=req_arm,
+            primary_arm=j1_primary_arm,
             corridor_arm=corridor_entry_arm,
             avoid_arm=runtime.signal_fsm.next_planned_arm,
         )
 
         if runtime.simulator_j2 is not None and runtime.signal_fsm_j2 is not None:
-            j2_scenario = (
-                "NORMAL_BALANCED"
-                if scenario_id in (
-                    "CONNECTORS_2_CROSSROADS",
-                    "EMERGENCY_AMBULANCE",
-                    "DUAL_AMBULANCE",
-                    "EMPTY_ACTIVE_ROAD",
-                    "VIP_CORRIDOR",
-                    "INTERSECTION_BLOCKED",
-                )
-                else scenario_id
-            )
             j2_colors = runtime.signal_fsm_j2.current_arm_colors()
-            runtime.simulator_j2.set_scenario(
+            j2_scen_state = runtime.simulator_j2.set_scenario(
                 j2_scenario,
                 signal_colors=j2_colors,
+                primary_arm=j2_primary_arm,
                 corridor_arm=runtime.connector.j2_arm if runtime.connector.connected else None,
             )
-            if j2_scenario in ("NORMAL_BALANCED", "IT_CORRIDOR_PEAK", "LOW_VOLUME_VLM_EDGE", "EQUAL_VOLUME_TIE"):
+            if j2_scenario == "INTERSECTION_BLOCKED":
+                scenario_state = {
+                    **j2_scen_state,
+                    "active_scenario": "INTERSECTION_BLOCKED",
+                    "jam_junction": "J2",
+                }
+            elif j1_scenario == "INTERSECTION_BLOCKED":
+                scenario_state["jam_junction"] = "J1"
+            if j2_scenario in ("NORMAL_BALANCED", "IT_CORRIDOR_PEAK", "LOW_VOLUME_VLM_EDGE", "EQUAL_VOLUME_TIE", "INTERSECTION_BLOCKED"):
                 runtime.signal_fsm_j2.reset_fairness_state()
             if j2_scenario in ("LOW_VOLUME_VLM_EDGE", "IT_CORRIDOR_PEAK", "EQUAL_VOLUME_TIE") and runtime.signal_fsm_j2.phase == "GREEN":
                 runtime.signal_fsm_j2.remaining_sec = min(runtime.signal_fsm_j2.remaining_sec, 4.0)
@@ -1142,6 +1236,8 @@ async def update_connector(
             green_wave_active=req.green_wave_active,
             spillback_guard=req.spillback_guard,
         )
+        if req.connected is not None:
+            runtime._last_blocked_junction = None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

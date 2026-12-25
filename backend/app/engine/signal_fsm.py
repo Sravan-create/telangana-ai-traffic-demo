@@ -89,6 +89,9 @@ class SignalFSM:
         # Priority hold & multi-ambulance tracking flags
         self.vip_active: bool = False
         self.intersection_blocked: bool = False
+        self.jam_hold_remaining_sec: float = 0.0
+        self.jam_clearing: bool = False
+        self.jam_blocked_arm: str | None = None
         self.dual_ambulance_queue: list[str] = []
 
         # Ambulance preemption + exact 5.0s post-crossing hold
@@ -1046,6 +1049,9 @@ class SignalFSM:
                 "ambulance_post_clear_sec": round(self.ambulance_post_clear_sec, 1),
                 "vip_active": bool(self.vip_active),
                 "intersection_blocked": bool(self.intersection_blocked),
+                "jam_hold_remaining_sec": round(self.jam_hold_remaining_sec, 1),
+                "jam_clearing": bool(self.jam_clearing),
+                "jam_blocked_arm": self.jam_blocked_arm,
                 "spillback_hold_arm": self.spillback_hold_arm,
                 "halted_arms": self.get_halted_arms(),
                 "dual_ambulance_queue": list(self.dual_ambulance_queue),
@@ -1120,6 +1126,9 @@ class SignalFSM:
         vip_active: bool = False,
         junction_blocked: bool = False,
         spillback_hold_arm: str | None = None,
+        jam_hold_remaining_sec: float = 0.0,
+        jam_clearing: bool = False,
+        jam_blocked_arm: str | None = None,
     ) -> dict[str, Any]:
         """Advance timers, VIP/jam/spillback holds, dual-ambulance preemption, 5s YOLO poll, T-10 lookahead, and safety interlock."""
         self._last_arm_stats = arm_stats
@@ -1158,7 +1167,7 @@ class SignalFSM:
             cross_choice = self._choose_deterministic(
                 arm_stats,
                 mode="SPILLBACK_HOLD",
-                reason_prefix="Corridor spillback hold (serving cross-traffic while J1 jammed)",
+                reason_prefix="Corridor spillback hold (serving cross-traffic while neighbor junction jammed)",
                 trigger="SPILLBACK_HOLD",
             )
             if self.phase == "GREEN" and self.active_arm == hold_arm:
@@ -1176,7 +1185,7 @@ class SignalFSM:
                 self._planned_duration_sec = int(cross_choice["duration_sec"])
                 self._planned_decision_meta = cross_choice
 
-        # 0A. Intersection Jam Hold (ALL_RED while middle intersection box [0.45..0.64] clears)
+        # 0A. Intersection Jam Hold (ALL_RED while middle intersection box [0.45..0.64] holds 5s then clears)
         if junction_blocked:
             if self._pending_decision_task is not None and not self._pending_decision_task.done():
                 self._pending_decision_task.cancel()
@@ -1184,21 +1193,36 @@ class SignalFSM:
             self._wave_override_pending = False
             self._pending_force_override = None
 
+            self.jam_hold_remaining_sec = round(max(0.0, float(jam_hold_remaining_sec)), 2)
+            self.jam_clearing = bool(jam_clearing)
+            self.jam_blocked_arm = (
+                jam_blocked_arm.upper().strip()
+                if jam_blocked_arm and jam_blocked_arm.upper().strip() in ARMS
+                else None
+            )
+
             if not self.intersection_blocked:
                 self.intersection_blocked = True
                 self.phase = "ALL_RED"
-                self.phase_duration_sec = 5.0
-                self.remaining_sec = 5.0
+                self.phase_duration_sec = 9.0
+                self.remaining_sec = round(
+                    max(0.2, self.jam_hold_remaining_sec + (0.0 if self.jam_clearing else 4.0)),
+                    1,
+                )
                 self.lookahead_active = False
                 self._empty_green_frames = 0
                 self._empty_green_elapsed = 0.0
                 self.next_planned_arm = self._preview_next_arm(arm_stats, active_tier=active_tier)
+                arm_note = f" ({self.jam_blocked_arm} approach)" if self.jam_blocked_arm else ""
                 jam_meta = {
                     "mode": "INTERSECTION_JAM_HOLD",
                     "trigger": "INTERSECTION_JAM_ALL_RED",
                     "endpoint": self._endpoint_for_arm(self.active_arm),
                     "http_status": 200,
-                    "reason": "INTERSECTION JAM DETECTED — ALL-RED MIDDLE CLEARANCE: holding all 4 arms RED while gridlocked center vehicles clear.",
+                    "reason": (
+                        f"INTERSECTION JAM DETECTED — ALL-RED MIDDLE CLEARANCE{arm_note}: "
+                        "5s stationary hold followed by gradual one-by-one middle evacuation."
+                    ),
                     "fairness_override": False,
                     "emergency_override": False,
                     "latency_ms": 0.2,
@@ -1210,18 +1234,24 @@ class SignalFSM:
                         async_log_audit(
                             "AI Autonomous Engine",
                             "INTERSECTION_JAM_ALL_RED",
-                            "Vehicles stalled in intersection box [0.45..0.64] — immediate ALL_RED clearance active.",
+                            f"Vehicles stalled in intersection box [0.45..0.64]{arm_note} — ALL_RED hold + gradual clearance active.",
                         )
                     )
                 except RuntimeError:
                     pass
             else:
                 self.phase = "ALL_RED"
-                self.remaining_sec = round(max(0.0, self.remaining_sec - dt), 3)
+                if self.jam_clearing:
+                    self.remaining_sec = round(max(0.2, self.remaining_sec - dt), 2)
+                else:
+                    self.remaining_sec = round(max(4.0, self.jam_hold_remaining_sec + 4.0), 2)
             return self._build_telemetry_snapshot(arm_stats)
 
         if self.intersection_blocked:
             self.intersection_blocked = False
+            self.jam_hold_remaining_sec = 0.0
+            self.jam_clearing = False
+            self.jam_blocked_arm = None
             if not vip_active and self.phase == "ALL_RED":
                 return await self._resume_from_hold(
                     arm_stats=arm_stats,

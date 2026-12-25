@@ -261,6 +261,16 @@ export interface CorridorDecision {
   >;
 }
 
+export interface BridgeVehicle {
+  id: string;
+  type: VehicleType;
+  dir: 'J1_TO_J2' | 'J2_TO_J1';
+  progress: number;
+  lane?: number;
+  speed?: number;
+  is_emergency: boolean;
+}
+
 export interface ConnectorState {
   connected: boolean;
   link_id: string;
@@ -274,6 +284,7 @@ export interface ConnectorState {
   sync_status: ConnectorSyncStatus;
   arbitration_reason: string;
   corridor_decision?: CorridorDecision | null;
+  bridge_vehicles?: BridgeVehicle[];
 }
 
 export interface YoloShowcaseFrame {
