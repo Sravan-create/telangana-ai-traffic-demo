@@ -326,11 +326,14 @@ class EngineRuntime:
 
             vehicles_sim = self.simulator.sync_with_detections(arm_stats, arm_colors)
 
+            anti_grid_ctrl = self.connector.anti_gridlock_controls() if self.connector.connected else {}
+            j2_jam_pending = bool(self.signal_fsm_j2.intersection_blocked or self.simulator_j2.jam_active)
             j1_spillback_arm = (
                 self.connector.j1_arm
-                if (self.connector.connected and (self.signal_fsm_j2.intersection_blocked or self.simulator_j2.jam_active))
-                else None
+                if (self.connector.connected and j2_jam_pending)
+                else anti_grid_ctrl.get("j1_hold_arm")
             )
+            j1_flush_arm = None if (j2_jam_pending or bool(sim_out.get("junction_blocked", False))) else anti_grid_ctrl.get("j1_flush_arm")
             fsm_out = await self.signal_fsm.step(
                 dt=dt,
                 arm_stats=arm_stats,
@@ -344,6 +347,7 @@ class EngineRuntime:
                 vip_active=self.simulator.vip_corridor_active,
                 junction_blocked=bool(sim_out.get("junction_blocked", False)),
                 spillback_hold_arm=j1_spillback_arm,
+                corridor_flush_arm=j1_flush_arm,
                 jam_hold_remaining_sec=float(sim_out.get("jam_hold_remaining_sec", 0.0)),
                 jam_clearing=bool(sim_out.get("jam_clearing", False)),
                 jam_blocked_arm=sim_out.get("jam_blocked_arm"),
@@ -455,11 +459,14 @@ class EngineRuntime:
             j2_vehicles_sim = self.simulator_j2.sync_with_detections(j2_arm_stats, j2_colors)
             self._j2_last_frames_bgr = j2_frames_bgr
 
+            j1_jam_active_now = bool(self.signal_fsm.intersection_blocked)
+            j2_jam_active_now = bool(j2_sim_out.get("junction_blocked", False))
             j2_spillback_arm = (
                 self.connector.j2_arm
-                if (self.connector.connected and self.signal_fsm.intersection_blocked)
-                else None
+                if (self.connector.connected and j1_jam_active_now)
+                else anti_grid_ctrl.get("j2_hold_arm")
             )
+            j2_flush_arm = None if (j1_jam_active_now or j2_jam_active_now) else anti_grid_ctrl.get("j2_flush_arm")
 
             j2_fsm_out = await self.signal_fsm_j2.step(
                 dt=dt,
@@ -472,8 +479,9 @@ class EngineRuntime:
                 active_scenario=self.simulator_j2.active_scenario,
                 ambulance_progress=j2_sim_out.get("ambulance_progress"),
                 vip_active=self.simulator_j2.vip_corridor_active,
-                junction_blocked=bool(j2_sim_out.get("junction_blocked", False)),
+                junction_blocked=j2_jam_active_now,
                 spillback_hold_arm=j2_spillback_arm,
+                corridor_flush_arm=j2_flush_arm,
                 jam_hold_remaining_sec=float(j2_sim_out.get("jam_hold_remaining_sec", 0.0)),
                 jam_clearing=bool(j2_sim_out.get("jam_clearing", False)),
                 jam_blocked_arm=j2_sim_out.get("jam_blocked_arm"),
@@ -547,13 +555,16 @@ class EngineRuntime:
             j2_vehicles_sim = self.simulator_j2.get_vehicles_sim()
 
             # --- 2-Crossroad Corridor Connector Coordination + 8-Signal LLM Arbitration ---
+            anti_flush_now = bool(
+                self.connector.connected and (anti_grid_ctrl.get("j1_flush_arm") or anti_grid_ctrl.get("j2_flush_arm"))
+            )
             now_mono = time.monotonic()
             need_arb = (
                 self._last_corridor_arb_at == 0.0
                 or (now_mono - self._last_corridor_arb_at) >= 1.0
                 or handoff_triggered
                 or j2_emerg_changed
-                or spillback_now != (self.connector.sync_status == "SPILLBACK_HOLD")
+                or (spillback_now or anti_flush_now) != (self.connector.sync_status == "SPILLBACK_HOLD")
             )
             if need_arb:
                 await self.connector.arbitrate_8_signals(

@@ -9,6 +9,11 @@ from typing import Any
 from app.config import ARMS, JUNCTION_1_SHORT_NAME, JUNCTION_2_NAME, OPPOSITE_ARM
 
 PRIORITY_MODES: tuple[str, ...] = ("J1_FIRST", "J2_FIRST", "AI_AUTO")
+BRIDGE_MIN_GAP: float = 0.14
+BRIDGE_MAX_PER_DIR: int = 6
+BRIDGE_ADMIT_CLEARANCE: float = 0.16
+BRIDGE_FLUSH_HIGH: int = 4
+BRIDGE_FLUSH_LOW: int = 1
 
 
 def _utc_iso() -> str:
@@ -37,6 +42,8 @@ class CorridorConnector:
         self._wave_dispatched_stamp: float | None = None
         self.bridge_vehicles: list[dict[str, Any]] = []
         self._bridge_seq: int = 1
+        self._flush_j1_to_j2_active: bool = False
+        self._flush_j2_to_j1_active: bool = False
         self.corridor_decision: dict[str, Any] = {
             "j1_green": "NORTH",
             "j2_green": "EAST",
@@ -103,6 +110,8 @@ class CorridorConnector:
             self._last_lead_green_started_at = None
             self._wave_dispatched_stamp = None
             self.bridge_vehicles.clear()
+            self._flush_j1_to_j2_active = False
+            self._flush_j2_to_j1_active = False
             self.arbitration_reason = (
                 "Corridor connector standby: Junction 1 and Junction 2 operating autonomously."
             )
@@ -257,6 +266,24 @@ class CorridorConnector:
                     f"SPILLBACK HOLD: J2 intersection jammed (ALL_RED) — holding J1.{self.j1_arm} RED "
                     "while serving J1 cross-traffic."
                 )
+            return self.to_dict()
+
+        ctrl = self.anti_gridlock_controls()
+        j1_to_j2_cnt, j2_to_j1_cnt = self.bridge_load_counts()
+        if ctrl["j2_flush_arm"] or ctrl["j1_flush_arm"]:
+            self._last_lead_green_started_at = None
+            self._wave_dispatched_stamp = None
+            self.sync_status = "SPILLBACK_HOLD"
+            parts: list[str] = []
+            if ctrl["j2_flush_arm"]:
+                parts.append(
+                    f"J1->J2 heavy ({j1_to_j2_cnt} veh): holding J1.{ctrl['j1_hold_arm']} RED & flushing J2.{ctrl['j2_flush_arm']} GREEN"
+                )
+            if ctrl["j1_flush_arm"]:
+                parts.append(
+                    f"J2->J1 heavy ({j2_to_j1_cnt} veh): holding J2.{ctrl['j2_hold_arm']} RED & flushing J1.{ctrl['j1_flush_arm']} GREEN"
+                )
+            self.arbitration_reason = "CORRIDOR FLUSH ACTIVE: " + " | ".join(parts) + "."
             return self.to_dict()
 
         spillback_detected = self.spillback_guard and (
@@ -503,6 +530,71 @@ class CorridorConnector:
                 key=lambda a: (arms_map[a]["pcu"], arms_map[a]["vehicle_count"], arms_map[a]["red_wait_sec"]),
             )
 
+        ctrl = self.anti_gridlock_controls() if self.connected else {}
+        j1_to_j2_cnt, j2_to_j1_cnt = self.bridge_load_counts()
+        bridge_total = j1_to_j2_cnt + j2_to_j1_cnt
+        feed_j1 = OPPOSITE_ARM.get(self.j1_arm, "WEST")
+        feed_j2 = OPPOSITE_ARM.get(self.j2_arm, "EAST")
+
+        def _apply_bridge_coordination(
+            cand_j1: str,
+            cand_j2: str,
+            base_reason: str,
+        ) -> tuple[str, str, list[str], str]:
+            if j1_blocked or j2_blocked or not self.connected:
+                reds = (
+                    [f"{j}.{a}" for j in ("J1", "J2") for a in ARMS]
+                    if (j1_blocked and j2_blocked)
+                    else ([f"J1.{a}" for a in ARMS] + [f"J2.{a}" for a in ARMS if a != cand_j2])
+                    if j1_blocked
+                    else ([f"J1.{a}" for a in ARMS if a != cand_j1] + [f"J2.{a}" for a in ARMS])
+                    if j2_blocked
+                    else [f"J1.{a}" for a in ARMS if a != cand_j1] + [f"J2.{a}" for a in ARMS if a != cand_j2]
+                )
+                return cand_j1, cand_j2, reds, base_reason
+
+            out_j1, out_j2 = cand_j1, cand_j2
+            flush_note: str | None = None
+            j1_flush = ctrl.get("j1_flush_arm")
+            j2_flush = ctrl.get("j2_flush_arm")
+            j1_hold = ctrl.get("j1_hold_arm")
+            j2_hold = ctrl.get("j2_hold_arm")
+
+            if j1_flush and j2_flush:
+                out_j1, out_j2 = j1_flush, j2_flush
+                flush_note = (
+                    f"CORRIDOR FLUSH ACTIVE at {ts}: middle heavy (J1->J2={j1_to_j2_cnt}, J2->J1={j2_to_j1_cnt}) "
+                    f"-> draining J1.{out_j1} GREEN & J2.{out_j2} GREEN while holding feeders RED."
+                )
+            elif j2_flush:
+                out_j2 = j2_flush
+                if out_j1 == j1_hold:
+                    out_j1 = _pick_arm(j1_arms, exclude=j1_hold)
+                flush_note = (
+                    f"CORRIDOR FLUSH ACTIVE at {ts}: J1->J2 middle heavy ({j1_to_j2_cnt} veh) "
+                    f"-> holding J1.{j1_hold} RED & flushing J2.{out_j2} GREEN."
+                )
+            elif j1_flush:
+                out_j1 = j1_flush
+                if out_j2 == j2_hold:
+                    out_j2 = _pick_arm(j2_arms, exclude=j2_hold)
+                flush_note = (
+                    f"CORRIDOR FLUSH ACTIVE at {ts}: J2->J1 middle heavy ({j2_to_j1_cnt} veh) "
+                    f"-> holding J2.{j2_hold} RED & flushing J1.{out_j1} GREEN."
+                )
+            elif bridge_total >= 3 and out_j1 == feed_j1 and out_j2 == feed_j2:
+                if j1_to_j2_cnt >= j2_to_j1_cnt:
+                    out_j2 = self.j2_arm
+                else:
+                    out_j1 = self.j1_arm
+                flush_note = (
+                    f"Anti-gridlock wave at {ts}: bridge={bridge_total} veh -> coordinated straight-through wave "
+                    f"J1.{out_j1} + J2.{out_j2} (blocked inward-feeding {feed_j1}/{feed_j2} collision)."
+                )
+
+            reds = [f"J1.{a}" for a in ARMS if a != out_j1] + [f"J2.{a}" for a in ARMS if a != out_j2]
+            return out_j1, out_j2, reds, (flush_note or base_reason)
+
         if vlm_brain is not None and hasattr(vlm_brain, "decide_corridor_8_signals"):
             res = await vlm_brain.decide_corridor_8_signals(
                 j1_arms=j1_arms,
@@ -542,6 +634,8 @@ class CorridorConnector:
                     f"SPILLBACK HOLD at {ts}: J1 jammed (ALL_RED) -> holding J2.{self.j2_arm} RED; "
                     f"serving J2 cross-traffic on J2.{j2_green}."
                 )
+            else:
+                j1_green, j2_green, red_arms, reason = _apply_bridge_coordination(j1_green, j2_green, reason)
 
             self.corridor_decision = {
                 "j1_green": j1_green,
@@ -582,11 +676,11 @@ class CorridorConnector:
                 j2_green = self.j2_arm
             else:
                 j2_green = _pick_arm(j2_arms)
-            red_arms = [f"J1.{a}" for a in ARMS if a != j1_green] + [f"J2.{a}" for a in ARMS if a != j2_green]
-            reason = (
+            base_r = (
                 f"8-signal corridor arbitrage at {ts}: J1.{j1_green} GREEN ({j1_arms[j1_green]['vehicle_count']} veh) "
-                f"& J2.{j2_green} GREEN ({j2_arms[j2_green]['vehicle_count']} veh); {len(red_arms)} arms RED."
+                f"& J2.{j2_green} GREEN ({j2_arms[j2_green]['vehicle_count']} veh)."
             )
+            j1_green, j2_green, red_arms, reason = _apply_bridge_coordination(j1_green, j2_green, base_r)
 
         self.corridor_decision = {
             "j1_green": j1_green,
@@ -599,29 +693,59 @@ class CorridorConnector:
         }
         return self.corridor_decision
 
+    def bridge_load_counts(self) -> tuple[int, int]:
+        """Return (J1_TO_J2_count, J2_TO_J1_count) currently on the connecting bridge."""
+        j1_to_j2 = sum(1 for b in self.bridge_vehicles if b.get("dir") == "J1_TO_J2")
+        j2_to_j1 = sum(1 for b in self.bridge_vehicles if b.get("dir") == "J2_TO_J1")
+        return j1_to_j2, j2_to_j1
+
+    def anti_gridlock_controls(self) -> dict[str, str | None]:
+        """Compute hysteresis-aware feeder holds and outward draining flush arms for J1 and J2."""
+        if not self.connected:
+            self._flush_j1_to_j2_active = False
+            self._flush_j2_to_j1_active = False
+            return {
+                "j1_hold_arm": None,
+                "j1_flush_arm": None,
+                "j2_hold_arm": None,
+                "j2_flush_arm": None,
+            }
+
+        j1_to_j2, j2_to_j1 = self.bridge_load_counts()
+        if j1_to_j2 >= BRIDGE_FLUSH_HIGH:
+            self._flush_j1_to_j2_active = True
+        elif j1_to_j2 <= BRIDGE_FLUSH_LOW:
+            self._flush_j1_to_j2_active = False
+
+        if j2_to_j1 >= BRIDGE_FLUSH_HIGH:
+            self._flush_j2_to_j1_active = True
+        elif j2_to_j1 <= BRIDGE_FLUSH_LOW:
+            self._flush_j2_to_j1_active = False
+
+        feed_j1 = OPPOSITE_ARM.get(self.j1_arm, "WEST")
+        feed_j2 = OPPOSITE_ARM.get(self.j2_arm, "EAST")
+        return {
+            "j1_hold_arm": feed_j1 if self._flush_j1_to_j2_active else None,
+            "j1_flush_arm": self.j1_arm if self._flush_j2_to_j1_active else None,
+            "j2_hold_arm": feed_j2 if self._flush_j2_to_j1_active else None,
+            "j2_flush_arm": self.j2_arm if self._flush_j1_to_j2_active else None,
+        }
+
     def seed_corridor_peak_bridge(self) -> list[dict[str, Any]]:
-        """Populate packed bidirectional bridge platoons when IT_CORRIDOR_PEAK runs on a connected corridor."""
+        """Populate well-spaced bidirectional bridge platoons (4 per dir = 8 <= 12 cap) on connected IT_CORRIDOR_PEAK."""
         if not self.connected:
             self.bridge_vehicles.clear()
             return []
         self.bridge_vehicles.clear()
         specs = (
-            ("J1_TO_J2", 0, 0.84, "bus"),
-            ("J1_TO_J2", 1, 0.76, "car"),
-            ("J1_TO_J2", 0, 0.62, "auto_rickshaw"),
-            ("J1_TO_J2", 1, 0.54, "two_wheeler"),
-            ("J1_TO_J2", 0, 0.38, "car"),
-            ("J1_TO_J2", 1, 0.32, "auto_rickshaw"),
-            ("J1_TO_J2", 0, 0.16, "two_wheeler"),
-            ("J1_TO_J2", 1, 0.10, "car"),
-            ("J2_TO_J1", 0, 0.82, "car"),
-            ("J2_TO_J1", 1, 0.74, "bus"),
-            ("J2_TO_J1", 0, 0.60, "two_wheeler"),
-            ("J2_TO_J1", 1, 0.52, "auto_rickshaw"),
-            ("J2_TO_J1", 0, 0.36, "bus"),
-            ("J2_TO_J1", 1, 0.30, "car"),
-            ("J2_TO_J1", 0, 0.14, "auto_rickshaw"),
-            ("J2_TO_J1", 1, 0.08, "two_wheeler"),
+            ("J1_TO_J2", 0, 0.80, "bus"),
+            ("J1_TO_J2", 1, 0.64, "car"),
+            ("J1_TO_J2", 0, 0.44, "auto_rickshaw"),
+            ("J1_TO_J2", 1, 0.28, "two_wheeler"),
+            ("J2_TO_J1", 0, 0.78, "car"),
+            ("J2_TO_J1", 1, 0.60, "bus"),
+            ("J2_TO_J1", 0, 0.42, "two_wheeler"),
+            ("J2_TO_J1", 1, 0.24, "auto_rickshaw"),
         )
         for direction, lane, prog, vt in specs:
             self._bridge_seq += 1
@@ -648,19 +772,19 @@ class CorridorConnector:
         sim_j1: Any = None,
         sim_j2: Any = None,
     ) -> list[dict[str, Any]]:
-        """Advance physical bridge vehicles along the straight road between J1.EAST and J2.WEST without dropping."""
+        """Advance bridge vehicles with strict car-following spacing (BRIDGE_MIN_GAP=0.14) and max 6/dir cap."""
         if not self.connected:
             self.bridge_vehicles.clear()
             return []
 
         dt = max(0.02, min(float(dt), 0.25))
         bridge_spd = 0.22
-        bridge_gap = 0.14
 
         remaining: list[dict[str, Any]] = []
+        jam_by_dir = {"J1_TO_J2": bool(j2_jammed), "J2_TO_J1": bool(j1_jammed)}
         for direction, downstream_jammed, target_sim, entry_arm in (
-            ("J1_TO_J2", bool(j2_jammed), sim_j2, self.j2_arm),
-            ("J2_TO_J1", bool(j1_jammed), sim_j1, self.j1_arm),
+            ("J1_TO_J2", jam_by_dir["J1_TO_J2"], sim_j2, self.j2_arm),
+            ("J2_TO_J1", jam_by_dir["J2_TO_J1"], sim_j1, self.j1_arm),
         ):
             for lane in (0, 1):
                 lane_items = sorted(
@@ -674,7 +798,7 @@ class CorridorConnector:
                     vt = str(bv.get("type", "car"))
                     is_emerg = bool(bv.get("is_emergency", False))
                     spd = 0.26 if is_emerg else bridge_spd
-                    max_by_front = (front_prog - bridge_gap) if front_prog is not None else 1.10
+                    max_by_front = (front_prog - BRIDGE_MIN_GAP) if front_prog is not None else 1.10
                     waiting_at_exit = prog >= 0.958 and float(bv.get("speed", 0.0)) <= 0.001
 
                     if downstream_jammed:
@@ -683,7 +807,7 @@ class CorridorConnector:
                             new_prog = min(prog + spd * dt, cap)
                             actual_spd = max(0.0, (new_prog - prog) / dt)
                         else:
-                            new_prog = min(prog, cap)
+                            new_prog = max(0.0, min(prog, cap))
                             actual_spd = 0.0
                     else:
                         step_prog = prog + spd * dt
@@ -718,29 +842,48 @@ class CorridorConnector:
                     remaining.append(bv)
                     front_prog = new_prog
 
-        # Feed all exited vehicles directly onto the bridge in their matching lane (zero drops)
+        # Admit exited vehicles ONLY if entry (progress < 0.16) is clear and direction count < cap (max 6/dir, 3 while downstream jammed)
         j1_feed_arm = OPPOSITE_ARM.get(self.j1_arm, "WEST")
         j2_feed_arm = OPPOSITE_ARM.get(self.j2_arm, "EAST")
         for direction, exited_list in (
             ("J1_TO_J2", (j1_exited or {}).get(j1_feed_arm, [])),
             ("J2_TO_J1", (j2_exited or {}).get(j2_feed_arm, [])),
         ):
+            max_dir = 3 if jam_by_dir[direction] else BRIDGE_MAX_PER_DIR
+            dir_items = [b for b in remaining if b["dir"] == direction]
             for item in exited_list:
-                chosen_lane = 0 if int(item.get("lane", 0)) <= 0 else 1
+                if len(dir_items) >= max_dir:
+                    break
+                pref_lane = 0 if int(item.get("lane", 0)) <= 0 else 1
                 vt = str(item.get("type", "car"))
                 is_emerg = bool(item.get("is_emergency", False) or vt == "ambulance")
-                self._bridge_seq += 1
-                remaining.append(
-                    {
-                        "id": f"BR-{direction[0]}{direction[-1]}-{self._bridge_seq:04d}",
-                        "type": vt,
-                        "dir": direction,
-                        "progress": 0.0,
-                        "lane": chosen_lane,
-                        "speed": 0.26 if is_emerg else bridge_spd,
-                        "is_emergency": is_emerg,
-                    }
+                entry_blocked = any(
+                    int(b["lane"]) == pref_lane and float(b["progress"]) < BRIDGE_ADMIT_CLEARANCE
+                    for b in dir_items
                 )
+                chosen_lane: int | None = None if entry_blocked else pref_lane
+                if chosen_lane is None and is_emerg:
+                    alt_lane = 1 - pref_lane
+                    if not any(
+                        int(b["lane"]) == alt_lane and float(b["progress"]) < BRIDGE_ADMIT_CLEARANCE
+                        for b in dir_items
+                    ):
+                        chosen_lane = alt_lane
+                if chosen_lane is None:
+                    continue
+
+                self._bridge_seq += 1
+                new_bv = {
+                    "id": f"BR-{direction[0]}{direction[-1]}-{self._bridge_seq:04d}",
+                    "type": vt,
+                    "dir": direction,
+                    "progress": 0.0,
+                    "lane": chosen_lane,
+                    "speed": 0.26 if is_emerg else bridge_spd,
+                    "is_emergency": is_emerg,
+                }
+                remaining.append(new_bv)
+                dir_items.append(new_bv)
 
         remaining.sort(key=lambda b: (b["dir"], int(b["lane"]), -float(b["progress"])))
         self.bridge_vehicles = remaining

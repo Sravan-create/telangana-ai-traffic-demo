@@ -835,7 +835,7 @@ function useBridgeVehicleInterpolation(bridgeVehicles: BridgeVehicle[]) {
           targetProgress: v.progress,
           dir: v.dir,
           lane: v.lane,
-          speed: v.speed ?? 0.28,
+          speed: v.speed ?? 0.22,
           lastUpdateMs: now,
         });
       } else {
@@ -845,7 +845,7 @@ function useBridgeVehicleInterpolation(bridgeVehicles: BridgeVehicle[]) {
         existing.targetProgress = v.progress;
         existing.dir = v.dir;
         existing.lane = v.lane;
-        existing.speed = v.speed ?? 0.28;
+        existing.speed = v.speed ?? 0.22;
         existing.lastUpdateMs = now;
       }
     }
@@ -870,7 +870,10 @@ function useBridgeVehicleInterpolation(bridgeVehicles: BridgeVehicle[]) {
         if (!el) return;
 
         const ageSec = Math.min(0.12, (now - state.lastUpdateMs) / 1000);
-        const desired = Math.min(1.0, Math.max(0.0, state.targetProgress + state.speed * ageSec));
+        const desired =
+          state.speed > 0
+            ? Math.min(1.0, Math.max(0.0, state.targetProgress + state.speed * ageSec))
+            : Math.min(1.0, Math.max(0.0, state.targetProgress));
         const alpha = 1 - Math.exp(-16 * dt);
         state.displayProgress += (desired - state.displayProgress) * alpha;
 
@@ -912,6 +915,7 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
   const isSpillback =
     connector.sync_status === 'SPILLBACK_HOLD' ||
     Boolean(j1.signal_state.intersection_blocked);
+  const flushActive = connector.sync_status === 'SPILLBACK_HOLD' || bridgeVehicles.length >= 6;
   const anyVip = Boolean(j1.signal_state.vip_active || j2.signal_state.vip_active);
   const anyBlocked = Boolean(
     j1.signal_state.intersection_blocked || j2.signal_state.intersection_blocked
@@ -970,6 +974,14 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
             >
               <AlertOctagon className="h-3.5 w-3.5" />
               INTERSECTION JAM — CLEARING MIDDLE (ALL RED)
+            </span>
+          )}
+          {flushActive && (
+            <span
+              data-testid="corridor-flush-pill"
+              className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-amber-900 animate-pulse"
+            >
+              CORRIDOR FLUSH ACTIVE
             </span>
           )}
           {isSpillback && (
@@ -1110,25 +1122,25 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
                 J1.{connector.junction_1.arm} ⇄ J2.{connector.junction_2.arm}
               </text>
               <rect
-                x="14"
+                x="10"
                 y="70"
-                width="140"
+                width="148"
                 height="24"
                 rx="12"
-                fill={isSpillback ? '#FEF3C7' : '#ECFDF5'}
-                stroke={isSpillback ? '#F59E0B' : '#6EE7B7'}
+                fill={flushActive ? '#FEF3C7' : '#ECFDF5'}
+                stroke={flushActive ? '#F59E0B' : '#6EE7B7'}
                 strokeWidth="1"
               />
               <text
                 x="84"
                 y="86"
                 textAnchor="middle"
-                fill={isSpillback ? '#92400E' : '#047857'}
-                fontSize="9.5"
+                fill={flushActive ? '#92400E' : '#047857'}
+                fontSize="9"
                 fontWeight="800"
                 fontFamily="JetBrains Mono, monospace"
               >
-                {isSpillback ? 'SPILLBACK HOLD' : 'GREEN WAVE SYNCED'}
+                {flushActive ? 'CORRIDOR FLUSH ACTIVE' : 'GREEN WAVE SYNCED'}
               </text>
               <text x="84" y="118" textAnchor="middle" fill="#475569" fontSize="9.5" fontWeight="700" fontFamily="JetBrains Mono, monospace">
                 OFFSET: {connector.travel_offset_sec}s • {connector.effective_first} FIRST
@@ -1152,30 +1164,30 @@ export const UnifiedCorridorCanvas: React.FC<UnifiedCorridorCanvasProps> = ({
                 LINK VEHICLES: {bridgeVehicles.length}
               </text>
             </g>
+          </g>
 
-            {/* Live 60 FPS Bridge Vehicles Driving Between J1 (x=800) and J2 (x=980) */}
-            <g data-testid="bridge-vehicles-layer">
-              {bridgeVehicles.map((bv) => {
-                const init = computeBridgeVehicleTransform(
-                  bv.id,
-                  bv.dir,
-                  bv.lane,
-                  bv.progress
-                );
-                return (
-                  <g
-                    key={bv.id}
-                    ref={(el) => {
-                      if (el) bridgeVehicleRefs.current.set(bv.id, el);
-                      else bridgeVehicleRefs.current.delete(bv.id);
-                    }}
-                    transform={`translate(${init.x.toFixed(2)}, ${init.y.toFixed(2)}) rotate(${init.angle})`}
-                  >
-                    <VehicleGlyph type={bv.type} isEmergency={bv.is_emergency} />
-                  </g>
-                );
-              })}
-            </g>
+          {/* Live 60 FPS Bridge Vehicles Driving Seamlessly Across x=800..980 (unclipped seam) */}
+          <g data-testid="bridge-vehicles-layer">
+            {bridgeVehicles.map((bv) => {
+              const init = computeBridgeVehicleTransform(
+                bv.id,
+                bv.dir,
+                bv.lane,
+                bv.progress
+              );
+              return (
+                <g
+                  key={bv.id}
+                  ref={(el) => {
+                    if (el) bridgeVehicleRefs.current.set(bv.id, el);
+                    else bridgeVehicleRefs.current.delete(bv.id);
+                  }}
+                  transform={`translate(${init.x.toFixed(2)}, ${init.y.toFixed(2)}) rotate(${init.angle})`}
+                >
+                  <VehicleGlyph type={bv.type} isEmergency={bv.is_emergency} />
+                </g>
+              );
+            })}
           </g>
         </svg>
       </div>

@@ -74,6 +74,7 @@ class SignalFSM:
             maxlen=5,
         )
         self.spillback_hold_arm: str | None = None
+        self.corridor_flush_arm: str | None = None
         self.skips: dict[str, int] = {arm: 0 for arm in ARMS}
         self._served_since: dict[str, set[str]] = {arm: set() for arm in ARMS}
         self.red_wait_sec: dict[str, float] = {arm: 0.0 for arm in ARMS}
@@ -559,12 +560,34 @@ class SignalFSM:
         mode: str,
         reason_prefix: str,
         trigger: str = "T-10_LOOKAHEAD",
+        preferred_arm: str | None = None,
     ) -> dict[str, Any]:
         """Select highest-demand eligible arm with 2-green cooldown halt and jam-scaled duration."""
         max_skips = int(self.config.get("max_skips", 3))
         endpoint = self._endpoint_for_arm(self.active_arm)
         candidates, halted, _ = self._eligible_arms_with_cooldown(arm_stats, exclude_active=self.active_arm)
         halted_note = f" (halted cooldown: {','.join(halted)})" if halted else ""
+
+        if preferred_arm and preferred_arm in ARMS and preferred_arm != self.spillback_hold_arm and preferred_arm != self.active_arm:
+            dur = self._scaled_green_duration(
+                arm_stats.get(preferred_arm, {}).get("queued_vehicles", 0),
+                arm_stats.get(preferred_arm, {}).get("pcu", 0.0),
+            )
+            return {
+                "green_arm": preferred_arm,
+                "duration_sec": dur,
+                "mode": mode,
+                "trigger": trigger,
+                "endpoint": endpoint,
+                "http_status": 200,
+                "reason": (
+                    f"{reason_prefix}: prioritizing corridor flush arm {preferred_arm} "
+                    f"({arm_stats.get(preferred_arm, {}).get('queued_vehicles', 0)} veh) -> {dur}s green."
+                ),
+                "fairness_override": False,
+                "emergency_override": False,
+                "latency_ms": 0.4,
+            }
 
         starving = [
             a for a in candidates
@@ -1053,6 +1076,7 @@ class SignalFSM:
                 "jam_clearing": bool(self.jam_clearing),
                 "jam_blocked_arm": self.jam_blocked_arm,
                 "spillback_hold_arm": self.spillback_hold_arm,
+                "corridor_flush_arm": self.corridor_flush_arm,
                 "halted_arms": self.get_halted_arms(),
                 "dual_ambulance_queue": list(self.dual_ambulance_queue),
                 "arms": arms_payload,
@@ -1126,17 +1150,24 @@ class SignalFSM:
         vip_active: bool = False,
         junction_blocked: bool = False,
         spillback_hold_arm: str | None = None,
+        corridor_flush_arm: str | None = None,
         jam_hold_remaining_sec: float = 0.0,
         jam_clearing: bool = False,
         jam_blocked_arm: str | None = None,
     ) -> dict[str, Any]:
-        """Advance timers, VIP/jam/spillback holds, dual-ambulance preemption, 5s YOLO poll, T-10 lookahead, and safety interlock."""
+        """Advance timers, VIP/jam/spillback holds, anti-gridlock flush, dual-ambulance preemption, 5s YOLO poll, T-10 lookahead, and safety interlock."""
         self._last_arm_stats = arm_stats
         self.spillback_hold_arm = (
             spillback_hold_arm.upper().strip()
             if spillback_hold_arm and spillback_hold_arm.upper().strip() in ARMS
             else None
         )
+        flush_cand = (
+            corridor_flush_arm.upper().strip()
+            if corridor_flush_arm and corridor_flush_arm.upper().strip() in ARMS
+            else None
+        )
+        self.corridor_flush_arm = flush_cand if flush_cand != self.spillback_hold_arm else None
         dt = max(0.02, min(dt, 0.25))
         amb_prog_map = ambulance_progress or {}
 
@@ -1155,7 +1186,7 @@ class SignalFSM:
         self.yolo_poll_interval_sec = int(poll_interval)
         just_entered_yellow = False
 
-        # 0. Corridor Spillback Hold: prevent dumping vehicles from spillback_hold_arm into jammed neighbor junction
+        # 0. Corridor Spillback / Anti-Gridlock Hold: prevent dumping vehicles from spillback_hold_arm
         if (
             self.spillback_hold_arm is not None
             and active_tier != "TIER_3"
@@ -1167,8 +1198,9 @@ class SignalFSM:
             cross_choice = self._choose_deterministic(
                 arm_stats,
                 mode="SPILLBACK_HOLD",
-                reason_prefix="Corridor spillback hold (serving cross-traffic while neighbor junction jammed)",
+                reason_prefix="Corridor spillback hold (serving cross-traffic while neighbor junction or bridge congested)",
                 trigger="SPILLBACK_HOLD",
+                preferred_arm=self.corridor_flush_arm,
             )
             if self.phase == "GREEN" and self.active_arm == hold_arm:
                 if self._pending_decision_task is not None and not self._pending_decision_task.done():
@@ -1184,6 +1216,59 @@ class SignalFSM:
                 self.next_planned_arm = cross_choice["green_arm"]
                 self._planned_duration_sec = int(cross_choice["duration_sec"])
                 self._planned_decision_meta = cross_choice
+
+        # 0C. Corridor Anti-Gridlock Middle Flush: preempt draining arm GREEN when middle bridge >= 4 vehicles
+        if (
+            self.corridor_flush_arm is not None
+            and not junction_blocked
+            and not vip_active
+            and active_tier != "TIER_3"
+            and self._pending_force_override is None
+            and not self._rank_emergency_arms(arm_stats)
+        ):
+            flush_arm = self.corridor_flush_arm
+            flush_dur = self._scaled_green_duration(
+                arm_stats.get(flush_arm, {}).get("queued_vehicles", 0),
+                arm_stats.get(flush_arm, {}).get("pcu", 0.0),
+            )
+            if self.phase == "GREEN" and self.active_arm != flush_arm:
+                if self._pending_decision_task is not None and not self._pending_decision_task.done():
+                    self._pending_decision_task.cancel()
+                self._pending_decision_task = None
+                self.next_planned_arm = flush_arm
+                self._planned_duration_sec = flush_dur
+                self._planned_decision_meta = {
+                    "mode": "CORRIDOR_FLUSH",
+                    "trigger": "CORRIDOR_FLUSH",
+                    "endpoint": self._endpoint_for_arm(self.active_arm),
+                    "http_status": 200,
+                    "reason": (
+                        f"Corridor Anti-Gridlock Flush: middle road congested -> preempting "
+                        f"{flush_arm} GREEN ({flush_dur}s) to drain bridge cleanly."
+                    ),
+                    "fairness_override": False,
+                    "emergency_override": False,
+                    "latency_ms": 0.3,
+                }
+                self._enter_yellow()
+                just_entered_yellow = True
+                self._lookahead_decided_this_phase = True
+            elif self.phase in ("YELLOW", "ALL_RED") and self.next_planned_arm != flush_arm:
+                self.next_planned_arm = flush_arm
+                self._planned_duration_sec = flush_dur
+                self._planned_decision_meta = {
+                    "mode": "CORRIDOR_FLUSH",
+                    "trigger": "CORRIDOR_FLUSH",
+                    "endpoint": self._endpoint_for_arm(self.active_arm),
+                    "http_status": 200,
+                    "reason": (
+                        f"Corridor Anti-Gridlock Flush: routing GREEN to {flush_arm} ({flush_dur}s) "
+                        "to clear middle corridor road."
+                    ),
+                    "fairness_override": False,
+                    "emergency_override": False,
+                    "latency_ms": 0.3,
+                }
 
         # 0A. Intersection Jam Hold (ALL_RED while middle intersection box [0.45..0.64] holds 5s then clears)
         if junction_blocked:
@@ -1548,9 +1633,28 @@ class SignalFSM:
                 or (elapsed_green >= 1.48 and (self._empty_green_frames >= 5 or self._empty_green_elapsed >= 0.48))
             )
 
-            if should_cutoff:
-                self.ghost_greens_eliminated += 1
+            active_q = arm_stats.get(self.active_arm, {}).get("queued_vehicles", 0)
+            other_qs = [
+                arm_stats.get(a, {}).get("queued_vehicles", 0)
+                for a in ARMS
+                if a != self.active_arm and a != self.spillback_hold_arm
+            ]
+            max_other_q = max(other_qs) if other_qs else 0
+            light_vs_jam_switch = (
+                poll_tick
+                and not should_cutoff
+                and self.corridor_flush_arm is None
+                and elapsed_green >= float(self.config.get("min_green", 10))
+                and self.remaining_sec > 4.0
+                and active_q <= 1
+                and max_other_q >= 6
+            )
+
+            if should_cutoff or light_vs_jam_switch:
+                if should_cutoff:
+                    self.ghost_greens_eliminated += 1
                 cutting_arm = self.active_arm
+                trig = "ZERO_VEHICLE_CUTOFF" if should_cutoff else "5S_ALL_ARM_POLL"
                 if self._pending_decision_task is not None and not self._pending_decision_task.done():
                     self._pending_decision_task.cancel()
                 self._pending_decision_task = None
@@ -1565,15 +1669,20 @@ class SignalFSM:
                     vlm_stall_simulated,
                     failover_manager,
                     active_scenario,
-                    trigger="ZERO_VEHICLE_CUTOFF",
+                    trigger=trig,
                 )
                 try:
                     loop = asyncio.get_running_loop()
+                    audit_msg = (
+                        f"YOLO detected 0 vehicles on {cutting_arm} -> immediate safe YELLOW->ALL_RED cut-off."
+                        if should_cutoff
+                        else f"5s YOLO all-arm scan: {cutting_arm} light ({active_q} veh) vs heavy jam ({max_other_q} veh) -> safe switchover."
+                    )
                     loop.create_task(
                         async_log_audit(
                             "AI Autonomous Engine",
-                            "ZERO_VEHICLE_CUTOFF",
-                            f"YOLO detected 0 vehicles on {cutting_arm} -> immediate safe YELLOW->ALL_RED cut-off.",
+                            trig,
+                            audit_msg,
                         )
                     )
                 except RuntimeError:
